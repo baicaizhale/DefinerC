@@ -32,15 +32,14 @@ DefinerC 是 Windows 摄像头防偷拍工具。它通过 **Device MFT（DMFT）
 ## 3. 目录结构
 
 ```
-Cargo.toml                  workspace: definerc-cam / definerc / cam-harness /
-                            cam-probe / definerc-core / definerc-dmft / dmft-harness
+Cargo.toml                  workspace: definerc / definerc-core / definerc-dmft /
+                            cam-probe / dmft-harness
 .cargo/config.toml          target-dir = "target"
 crates/definerc-core        config/blur/black/log/report/sys（共享核心与单测）
 crates/definerc-dmft        DMFT COM 实现（transform.rs 状态机、pin.rs、lib.rs）
 crates/definerc             WinUI 3 托盘主程序（main.rs、preview.rs、tray.rs、hud.rs、
                             pipe.rs、status.rs、autostart.rs、build.rs、winui_extra.rs）
-crates/definerc-cam         虚拟摄像头（不在主流程）
-crates/cam-harness / cam-probe / dmft-harness   诊断与回归工具
+crates/cam-probe / dmft-harness   诊断与回归工具
 scripts/dmft-install.ps1 / dmft-uninstall.ps1 / dmft-status.ps1 / *.cmd
 scripts/install.ps1         最终用户一键安装脚本
 scripts/dev/make-package.ps1 / make-release.ps1 / make-icons.py
@@ -104,7 +103,7 @@ dist\dmft\definerc_dmft.dll
 - **实时预览解码**：`Frame` 带会话 id，`on_preview_frame` 丢弃 id 不匹配的帧。不要信任 `MF_MT_DEFAULT_STRIDE`（可能缺失或与实际格式不符），`effective_stride()` 按缓冲区长度推导步幅；RGB32 每行是 `w * 4` 字节而非 `w`。首帧解码结果写 `%TEMP%\DefinerC-preview.log`。
 - **MJPG 黑屏期**：无法原地涂黑的 MJPG 帧采用丢帧（日志 `dropping frames during blackout`）；颜色流优先协商未压缩格式。
 - **DMFT DLL 同步**：改动 DMFT 后要同步 `target/release/definerc_dmft.dll`、`dist/dmft/`、`dist/DefinerC-win-x64/dist/dmft/` 与已安装的 `%ProgramData%\DefinerC\`；对比 sha256 并核对 `dmft.log` 时间戳确认加载的是新版本。
-- **命名约定**：`DefinerC`（产品名）、`definerc`（crate/路径）、`DEFINERC`（环境变量前缀）。CLSID GUID `{20195221-D3E8-4105-9AAB-877ABFEF000E}` 与虚拟摄像头 `"PEEP"` 魔数 `0x5045_4550` 保持不变。
+- **命名约定**：`DefinerC`（产品名）、`definerc`（crate/路径）、`DEFINERC`（环境变量前缀）。CLSID GUID `{20195221-D3E8-4105-9AAB-877ABFEF000E}` 与 DMFT ping 魔数前缀 `0x5045_0000` 保持不变（用于安装前校验 DLL 身份）。
 - **`config.rs` 单测**：使用纯函数 `parse(&str)`，不要直接读 `%ProgramData%`（会被本机设置污染）。
 
 ## 7. 测试与验证
@@ -124,7 +123,7 @@ dist\dmft\definerc_dmft.dll
 
 ## 9. 贡献约定
 
-- 改动前先阅读对应源码；`crates/definerc-cam` 与 `cam-harness` / `cam-probe` / `dmft-harness` 不在主流程内，修改前先确认影响范围。
+- 改动前先阅读对应源码；`cam-probe` 与 `dmft-harness` 是诊断工具，修改前先确认影响范围。
 - 安装/卸载脚本会写 HKLM 并重启相机 Frame Server，测试时注意是否有程序正在使用摄像头。
 - Windows 下建议使用 PowerShell 运行 `git` 提交（GPG 签名可正常工作）；不要关闭签名校验或跳过 hooks。
 - `.workbuddy-ai/` 是本地工作区数据目录（已 gitignore），清理工作区时请勿误删。

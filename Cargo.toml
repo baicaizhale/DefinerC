@@ -1,9 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/definerc-cam",
     "crates/definerc",
-    "crates/cam-harness",
     "crates/cam-probe",
     "crates/definerc-core",
     "crates/definerc-dmft",
