@@ -102,6 +102,17 @@ impl Hud {
         let app_window = window
             .AppWindow()
             .map_err(|e| naui::Error::new("get the indicator's AppWindow", e.message()))?;
+        // A WinUI window is visible the moment it is created, at the runtime's
+        // default size (about 1280x744 DIP). Hide it at once so the empty frame
+        // never sits on top of the user's screen before the first indicator is
+        // shown.
+        let _ = app_window.Hide();
+        let _ = app_window.MoveAndResize(windows::Graphics::RectInt32 {
+            X: 0,
+            Y: 0,
+            Width: 1,
+            Height: 1,
+        });
         // A presenter without frame, title bar or caption buttons (the kind a
         // context menu gets).
         let presenter = OverlappedPresenter::CreateForContextMenu()

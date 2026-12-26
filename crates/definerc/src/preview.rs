@@ -41,18 +41,18 @@ pub struct Preview {
 }
 
 impl Preview {
-    pub fn start(link: &str, sender: Sender<Frame>) -> Self {
+    pub fn start(link: &str, sender: Sender<(u64, Frame)>, id: u64) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let link = link.to_string();
         let stop_flag = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("DefinerC-Preview".into())
             .spawn(move || {
-                let result = capture(&link, &stop_flag, &sender);
+                let result = capture(&link, &stop_flag, &sender, id);
                 if let Err(error) = result {
-                    let _ = sender.send(Frame::Error(error));
+                    let _ = sender.send((id, Frame::Error(error)));
                 }
-                let _ = sender.send(Frame::Stopped);
+                let _ = sender.send((id, Frame::Stopped));
             });
         Self { stop, thread: thread.ok() }
     }
@@ -82,7 +82,12 @@ impl Drop for Preview {
     }
 }
 
-fn capture(link: &str, stop: &AtomicBool, sender: &Sender<Frame>) -> Result<(), String> {
+fn capture(
+    link: &str,
+    stop: &AtomicBool,
+    sender: &Sender<(u64, Frame)>,
+    id: u64,
+) -> Result<(), String> {
     // SAFETY: COM and Media Foundation are initialized and shut down on this
     // worker thread only.
     unsafe {
@@ -92,7 +97,7 @@ fn capture(link: &str, stop: &AtomicBool, sender: &Sender<Frame>) -> Result<(), 
             return Err(format!("无法启动媒体基础：{e}"));
         }
     }
-    let result = capture_inner(link, stop, sender);
+    let result = capture_inner(link, stop, sender, id);
     unsafe {
         let _ = MFShutdown();
         let _ = CoUninitialize();
@@ -100,7 +105,20 @@ fn capture(link: &str, stop: &AtomicBool, sender: &Sender<Frame>) -> Result<(), 
     result
 }
 
-fn capture_inner(link: &str, stop: &AtomicBool, sender: &Sender<Frame>) -> Result<(), String> {
+fn plog(message: &str) {
+    use std::io::Write as _;
+    let path = std::env::temp_dir().join("DefinerC-preview.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
+fn capture_inner(
+    link: &str,
+    stop: &AtomicBool,
+    sender: &Sender<(u64, Frame)>,
+    id: u64,
+) -> Result<(), String> {
     let mut attrs: Option<IMFAttributes> = None;
     unsafe {
         MFCreateAttributes(&mut attrs, 2)
@@ -146,6 +164,10 @@ fn capture_inner(link: &str, stop: &AtomicBool, sender: &Sender<Frame>) -> Resul
             .map_err(|e| format!("设置 RGB32 失败：{e}"))?;
         req.SetUINT64(&MF_MT_FRAME_SIZE, ((320u64) << 32) | 180)
             .map_err(|e| format!("设置预览尺寸失败：{e}"))?;
+        // Ask for a small RGB32 frame: the Source Reader's video processor
+        // converts NV12 / YUY2 / MJPG for us when the camera supports it. Not
+        // every camera does, so the actual format is read back below and
+        // decoded as-is when the request is refused.
         let _ = reader.SetCurrentMediaType(stream, None, &req);
 
         let current = reader
@@ -159,16 +181,22 @@ fn capture_inner(link: &str, stop: &AtomicBool, sender: &Sender<Frame>) -> Resul
             .map_err(|e| format!("无法读取视频尺寸：{e}"))?;
         let width = (size >> 32) as u32;
         let height = size as u32;
-        let stride = current
+        // Do not trust MF_MT_DEFAULT_STRIDE here: after the RGB32 request it
+        // can still hold width * 4 for an NV12 frame (5120 instead of 1280),
+        // which made every frame fail to decode and left the preview empty.
+        // to_rgba derives the real stride from the buffer length; the
+        // attribute is only consulted for a negative (bottom-up) RGB32 stride.
+        let stride_hint = current
             .GetUINT32(&MF_MT_DEFAULT_STRIDE)
             .map(|v| v as i32)
-            .unwrap_or(width as i32 * 4);
+            .unwrap_or(0);
         if width == 0 || height == 0 || width > 4096 || height > 4096 {
             return Err(format!("摄像头返回了无效尺寸 {width}x{height}"));
         }
-        let _ = sender.send(Frame::Started);
+        let _ = sender.send((id, Frame::Started));
 
         let mut buffer = vec![0u8; width as usize * height as usize * 4];
+        let mut logged = false;
         while !stop.load(Ordering::Relaxed) {
             let mut sample: Option<IMFSample> = None;
             let mut flags = 0u32;
@@ -192,8 +220,19 @@ fn capture_inner(link: &str, stop: &AtomicBool, sender: &Sender<Frame>) -> Resul
                 thread::sleep(Duration::from_millis(20));
                 continue;
             };
-            if let Some((out_w, out_h, rgba)) = to_rgba(&sample, &subtype, width, height, stride, &mut buffer) {
-                let _ = sender.send(Frame::Image { width: out_w, height: out_h, rgba });
+            if let Some((out_w, out_h, rgba)) =
+                to_rgba(&sample, &subtype, width, height, stride_hint, &mut buffer)
+            {
+                if !logged {
+                    logged = true;
+                    plog(&format!(
+                        "first frame decoded: {out_w}x{out_h} from {width}x{height}"
+                    ));
+                }
+                let _ = sender.send((id, Frame::Image { width: out_w, height: out_h, rgba }));
+            } else if !logged {
+                logged = true;
+                plog(&format!("cannot decode sample for subtype {subtype:?}"));
             }
             // The preview is for human eyes: cap it at roughly 12 fps so the
             // UI thread is never flooded with frame redraws.
@@ -211,7 +250,7 @@ fn to_rgba(
     subtype: &windows_core::GUID,
     width: u32,
     height: u32,
-    stride: i32,
+    stride_hint: i32,
     _scratch: &mut Vec<u8>,
 ) -> Option<(u32, u32, Vec<u8>)> {
     let count = unsafe { sample.GetBufferCount().ok()? };
@@ -227,10 +266,81 @@ fn to_rgba(
         None
     } else {
         let bytes = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
-        decode_frame(bytes, subtype, width, height, stride)
+        match effective_stride(bytes.len(), subtype, width, height, stride_hint) {
+            Some(stride) => {
+                let out = decode_frame(bytes, subtype, width, height, stride);
+                if out.is_none() {
+                    plog(&format!(
+                        "decode_frame failed: len={} stride={stride} {width}x{height} subtype={subtype:?}",
+                        bytes.len()
+                    ));
+                }
+                out
+            }
+            None => {
+                plog(&format!(
+                    "no stride: len={} hint={stride_hint} {width}x{height} subtype={subtype:?}",
+                    bytes.len()
+                ));
+                None
+            }
+        }
     };
     let _ = unsafe { buffer.Unlock() };
     result.map(|(w, h, rgba)| downscale(w, h, rgba))
+}
+
+/// Works out the row stride from the size of the sample buffer.
+///
+/// Media Foundation's `MF_MT_DEFAULT_STRIDE` attribute is not reliable on the
+/// preview reader (it kept reporting `width * 4` for an NV12 frame), so the
+/// stride is derived from how many bytes the sample actually carries. Only a
+/// negative RGB32 stride (a bottom-up image) is taken from the hint, because
+/// it cannot be seen in the buffer length.
+fn effective_stride(
+    len: usize,
+    subtype: &windows_core::GUID,
+    width: u32,
+    height: u32,
+    hint: i32,
+) -> Option<i32> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if *subtype == MFVideoFormat_RGB32 {
+        if hint < 0 && hint.unsigned_abs() as usize >= w * 4 {
+            return Some(hint);
+        }
+        let per_row = len / h;
+        if per_row >= w * 4 {
+            Some(per_row as i32)
+        } else {
+            None
+        }
+    } else if *subtype == MFVideoFormat_YUY2 || *subtype == MFVideoFormat_UYVY {
+        let per_row = w * 2;
+        if len >= per_row * h {
+            Some(per_row as i32)
+        } else {
+            None
+        }
+    } else if *subtype == MFVideoFormat_NV12
+        || *subtype == MFVideoFormat_I420
+        || *subtype == MFVideoFormat_IYUV
+        || *subtype == MFVideoFormat_YV12
+    {
+        // 4:2:0: a full-size luma plane and a half-size chroma plane, so the
+        // luma stride is two thirds of the buffer divided by the height.
+        let y_stride = (len * 2 / 3) / h;
+        if y_stride >= w {
+            Some(y_stride as i32)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 fn decode_frame(
@@ -258,11 +368,15 @@ fn decode_frame(
     };
 
     if *subtype == MFVideoFormat_RGB32 {
+        let abs = stride.unsigned_abs() as usize;
+        let row_bytes = w.checked_mul(4)?;
+        if abs < row_bytes || bytes.len() < abs.checked_mul(h)? {
+            return None;
+        }
         for y in 0..h {
-            let src = row(y)?;
-            if src.len() < w * 4 {
-                return None;
-            }
+            let src_row = if stride < 0 { h - 1 - y } else { y };
+            let at = src_row * abs;
+            let src = &bytes[at..at + row_bytes];
             for x in 0..w {
                 put(&mut rgba, x, y, src[x * 4 + 2], src[x * 4 + 1], src[x * 4]);
             }

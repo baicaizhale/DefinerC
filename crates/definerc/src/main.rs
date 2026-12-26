@@ -36,8 +36,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use naui::{
-    Bitmap, Breakpoint, CloseResponse, Length, Orientation, Padding, Painter, Rect, ScrollPolicy,
-    Sizing, TextColor, TextStyle,
+    Align, Bitmap, Breakpoint, ButtonRole, CloseResponse, Gradient, Length, Orientation, Padding,
+    Painter, Path as CanvasPath, Point, Rect, ScrollPolicy, Sizing, TextColor, TextStyle,
 };
 use definerc_core::config::Settings;
 use definerc_core::report::{PHASE_BLACKOUT, PHASE_IDLE, PHASE_LIVE};
@@ -52,13 +52,18 @@ use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNORMAL
 const TRAY_ICON: &[u8] = include_bytes!("../assets/tray.ico");
 /// How fast the exclamation mark blinks.
 const BLINK: Duration = Duration::from_millis(450);
-const PREVIEW_WIDTH: f64 = 280.0;
-const PREVIEW_HEIGHT: f64 = 158.0;
 /// Minimum touch target height (roughly 9 mm on a 96 DPI screen).
 const TOUCH_HEIGHT: f64 = 44.0;
+/// Default content size of the main window (clamped to the monitor's work area).
+const WINDOW_WIDTH: f64 = 840.0;
+const WINDOW_HEIGHT: f64 = 720.0;
+/// Smallest content size the layout is designed for.
+const MIN_WIDTH: f64 = 400.0;
+const MIN_HEIGHT: f64 = 520.0;
 
-fn touch_sizing() -> Sizing {
-    Sizing::new().min_height(TOUCH_HEIGHT)
+/// A control that stretches across its card and keeps a comfortable touch height.
+fn field_sizing() -> Sizing {
+    Sizing::new().width(Length::Fill).min_height(TOUCH_HEIGHT)
 }
 
 /// Keeps the ScrollViewer exactly at the window's client area in DIP.
@@ -83,6 +88,65 @@ fn fit_scroll(scroll: &naui::Scroll, hwnd: Option<HWND>) {
             let height = (rect.bottom - rect.top) as f64 / scale;
             scroll.set_sizing(Sizing::fixed(width, height));
         }
+    }
+}
+
+/// Fits the window shown for the first time into the work area of its monitor.
+///
+/// `ui.window` sizes the content area in DIP, so on a small or scaled screen the
+/// 760x660 default can extend below the taskbar. Clamp the content size to the
+/// work area (the content still scrolls) and centre the window inside it.
+fn fit_initial_window(window: &naui::Window, hwnd: Option<HWND>) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+
+    // WinUI adds the caption area on top of the requested content height, so
+    // keep a slightly wider margin than the visual frame to stay off the taskbar.
+    const MARGIN: f64 = 20.0;
+    let Some(hwnd) = hwnd else { return };
+    // SAFETY: read-only queries on the window owned by this UI thread.
+    unsafe {
+        let mut outer = RECT::default();
+        let mut client = RECT::default();
+        if GetWindowRect(hwnd, &mut outer).is_err() || GetClientRect(hwnd, &mut client).is_err() {
+            return;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return;
+        }
+        let scale = (GetDpiForWindow(hwnd) as f64 / 96.0).max(1.0);
+        let work_w = (info.rcWork.right - info.rcWork.left) as f64 / scale;
+        let work_h = (info.rcWork.bottom - info.rcWork.top) as f64 / scale;
+        let work_x = info.rcWork.left as f64 / scale;
+        let work_y = info.rcWork.top as f64 / scale;
+        // The frame (title bar and borders) is what stays outside the content
+        // area. Before the first show the rects may still be empty, so fall
+        // back to a typical frame instead of trusting a zero difference.
+        let mut frame_w =
+            ((outer.right - outer.left) - (client.right - client.left)) as f64 / scale;
+        let mut frame_h =
+            ((outer.bottom - outer.top) - (client.bottom - client.top)) as f64 / scale;
+        if !(0.0..=120.0).contains(&frame_w) {
+            frame_w = 16.0;
+        }
+        if !(0.0..=120.0).contains(&frame_h) {
+            frame_h = 40.0;
+        }
+        let width = WINDOW_WIDTH.min(work_w - frame_w - 2.0 * MARGIN).max(MIN_WIDTH);
+        let height = WINDOW_HEIGHT.min(work_h - frame_h - 2.0 * MARGIN).max(MIN_HEIGHT);
+        window.set_size(width, height);
+        let x = work_x + ((work_w - (width + frame_w)) / 2.0).max(MARGIN);
+        let y = work_y + ((work_h - (height + frame_h)) / 2.0).max(MARGIN);
+        window.set_position(x, y);
     }
 }
 
@@ -174,15 +238,17 @@ struct App {
     hud: hud::Hud,
     /// Notified when an installer script has ended: whether it succeeded.
     done: Option<naui::Sender<Result<(), String>>>,
-    /// Notified when the preview thread produced a frame.
-    preview_sender: Option<naui::Sender<preview::Frame>>,
+    /// Notified when the preview thread produced a frame (tagged with the
+    /// preview session so stale frames from a stopped thread are dropped).
+    preview_sender: Option<naui::Sender<(u64, preview::Frame)>>,
     /// Run once a script succeeded (leaving the app after an uninstall).
     after_script: Option<Box<dyn FnOnce(&mut Self)>>,
     /// Whether the main window is on screen.
     visible: bool,
 
-    state_label: naui::Label,
-    activity_label: naui::Label,
+    hero_state: Rc<RefCell<HeroState>>,
+    hero_canvas: naui::Canvas,
+    scroll: naui::Scroll,
     detail_label: naui::Label,
     log_label: naui::Label,
     message_label: naui::Label,
@@ -212,6 +278,7 @@ struct App {
     preview_label: naui::Label,
     preview: Option<preview::Preview>,
     preview_link: Option<String>,
+    preview_id: u64,
 
     /// What each client of the pipe reports: (phase, pid).
     clients: HashMap<u64, (u8, u32)>,
@@ -259,13 +326,17 @@ impl App {
         if let Err(error) = self.hud.show(look) {
             self.show_message(Some(error.to_string()));
         }
-        let (text, color) = match self.phase {
-            PHASE_BLACKOUT => ("有程序刚刚打开了摄像头：画面暂时是黑的", TextColor::Danger),
-            PHASE_LIVE => ("有程序正在使用摄像头", TextColor::Warning),
-            _ => ("没有程序在使用摄像头", TextColor::Secondary),
+        let (text, activity) = match self.phase {
+            PHASE_BLACKOUT => ("有程序刚刚打开了摄像头：画面暂时是黑的", Activity::Blackout),
+            PHASE_LIVE => ("有程序正在使用摄像头", Activity::Live),
+            _ => ("没有程序在使用摄像头", Activity::Idle),
         };
-        self.activity_label.set_text(text);
-        self.activity_label.set_color(color);
+        {
+            let mut hero = self.hero_state.borrow_mut();
+            hero.activity_text = text.to_string();
+            hero.activity = activity;
+        }
+        self.hero_canvas.redraw();
         if let Some(tray) = &self.tray {
             tray.set_tooltip(if self.phase == PHASE_IDLE {
                 "DefinerC"
@@ -322,6 +393,7 @@ impl App {
         }
         self.window.show();
         self.visible = true;
+        fit_scroll(&self.scroll, self.hwnd);
     }
 
     fn hide_window(&mut self) {
@@ -415,20 +487,36 @@ impl App {
         let snapshot = status::snapshot();
         let total = snapshot.cameras.len();
         let protected = snapshot.protected_count();
-        let (text, color): (String, TextColor) = if snapshot.registered_dll.is_none() {
-            ("未安装保护".into(), TextColor::Secondary)
+        let (title, tone, badge): (String, HeroTone, &str) = if snapshot.registered_dll.is_none() {
+            ("未安装保护".into(), HeroTone::Off, "未防护")
         } else if total == 0 {
-            ("已安装（现在没有接入摄像头）".into(), TextColor::Success)
+            ("已安装（现在没有接入摄像头）".into(), HeroTone::Ok, "已就绪")
         } else if protected == total {
-            (format!("已保护 {total} 个摄像头"), TextColor::Success)
+            (format!("已保护 {total} 个摄像头"), HeroTone::Ok, "防护中")
         } else {
             (
                 format!("已安装，但 {} 个摄像头未受保护", total - protected),
-                TextColor::Warning,
+                HeroTone::Warn,
+                "部分保护",
             )
         };
-        self.state_label.set_text(&text);
-        self.state_label.set_color(color);
+        let (tone, title, badge) = if snapshot.paused && snapshot.registered_dll.is_some() {
+            (HeroTone::Paused, "保护已暂停".to_string(), "已暂停")
+        } else {
+            (tone, title, badge)
+        };
+        {
+            let mut hero = self.hero_state.borrow_mut();
+            hero.title = title;
+            hero.tone = tone;
+            hero.badge = badge.to_string();
+            hero.cameras = if total == 0 {
+                "未检测到摄像头".to_string()
+            } else {
+                format!("{total} 个摄像头 · {protected} 个受保护")
+            };
+        }
+        self.hero_canvas.redraw();
 
         let mut lines = Vec::new();
         for camera in &snapshot.cameras {
@@ -471,7 +559,7 @@ impl App {
             let ctx = self.ctx.clone();
             for camera in &snapshot.cameras {
                 if let Ok(button) = self.ui.button("摄像头") {
-                    button.set_sizing(touch_sizing());
+                    button.set_sizing(field_sizing());
                     if let Some((app, later)) = &ctx {
                         let app = Rc::clone(app);
                         let later = Rc::clone(later);
@@ -538,12 +626,18 @@ impl App {
         }
     }
 
-    /// Starts (or restarts) the live preview of one camera.
+    /// Starts the live preview of one camera; clicking the camera that is
+    /// already previewed stops it again.
     fn select_camera(&mut self, link: &str) {
-        if self.preview_link.as_deref() == Some(link) && self.preview.is_some() {
+        if self.preview_link.as_deref() == Some(link) {
+            if self.preview.is_some() {
+                self.stop_preview();
+            }
             return;
         }
         self.stop_preview();
+        self.preview_id = self.preview_id.wrapping_add(1);
+        let id = self.preview_id;
         self.preview_link = Some(link.to_string());
         let name = self
             .camera_info
@@ -554,21 +648,26 @@ impl App {
         *self.preview_bitmap.borrow_mut() = None;
         self.preview_canvas.redraw();
         if let Some(sender) = self.preview_sender.clone() {
-            self.preview = Some(preview::Preview::start(link, sender));
+            self.preview = Some(preview::Preview::start(link, sender, id));
         }
         self.refresh_camera_states();
     }
 
+    /// Stops the preview without waiting for the capture thread: the thread
+    /// only checks a flag between reads, and its later frames are ignored
+    /// because their session id no longer matches. This keeps the UI from
+    /// freezing while a camera read is blocked.
     fn stop_preview(&mut self) {
+        self.preview_id = self.preview_id.wrapping_add(1);
         if let Some(mut active) = self.preview.take() {
-            active.stop();
+            active.signal_stop();
         }
         self.clear_preview_ui();
+        self.refresh_camera_states();
     }
 
-    /// Same as `stop_preview`, but detaches the capture thread instead of
-    /// joining it on the UI thread during exit.
     fn stop_preview_for_quit(&mut self) {
+        self.preview_id = self.preview_id.wrapping_add(1);
         if let Some(mut active) = self.preview.take() {
             active.signal_stop();
         }
@@ -579,10 +678,18 @@ impl App {
         self.preview_link = None;
         *self.preview_bitmap.borrow_mut() = None;
         self.preview_canvas.redraw();
-        self.preview_label.set_text("未选择预览");
+        self.preview_label.set_text(if self.camera_buttons.is_empty() {
+            "未接入摄像头"
+        } else {
+            "点击上方摄像头查看预览（再次点击可关闭）"
+        });
     }
 
-    fn on_preview_frame(&mut self, frame: preview::Frame) {
+    fn on_preview_frame(&mut self, message: (u64, preview::Frame)) {
+        let (id, frame) = message;
+        if id != self.preview_id {
+            return;
+        }
         match frame {
             preview::Frame::Started => {
                 if let Some(link) = &self.preview_link {
@@ -599,9 +706,14 @@ impl App {
                 }
             }
             preview::Frame::Image { width, height, rgba } => {
-                if let Ok(bitmap) = Bitmap::from_pixels(width, height, &rgba) {
-                    *self.preview_bitmap.borrow_mut() = Some(bitmap);
-                    self.preview_canvas.redraw();
+                match Bitmap::from_pixels(width, height, &rgba) {
+                    Ok(bitmap) => {
+                        *self.preview_bitmap.borrow_mut() = Some(bitmap);
+                        self.preview_canvas.redraw();
+                    }
+                    Err(error) => {
+                        log_event(&format!("预览帧无法显示：{width}x{height} {error}"));
+                    }
                 }
             }
             preview::Frame::Error(error) => {
@@ -613,6 +725,25 @@ impl App {
                 self.refresh_camera_states();
             }
             preview::Frame::Stopped => {}
+        }
+    }
+
+    /// Shows the three indicator looks in turn: the blinking warning for the
+    /// configured delay, the dot for four seconds, then nothing. Scheduled
+    /// through the shared handles so no borrow is held across the timer.
+    fn preview_indicator(&mut self) {
+        let delay = self.settings.delay_ms.max(500);
+        self.preview_phase = Some((PHASE_BLACKOUT, Instant::now() + Duration::from_millis(delay as u64)));
+        self.blink_on = true;
+        self.refresh_indicator();
+        if let Some((app, later)) = self.ctx.clone() {
+            let later = Rc::clone(&later);
+            self.ui.tasks().after(Duration::from_millis(delay as u64), move || {
+                with(app, later, |app| {
+                    app.preview_phase = Some((PHASE_LIVE, Instant::now() + Duration::from_secs(4)));
+                    app.refresh_indicator();
+                });
+            });
         }
     }
 
@@ -804,29 +935,226 @@ fn read_text(path: &Path) -> String {
     }
 }
 
-/// Shows the three looks in turn: warning for the configured delay (blinking),
-/// the dot for four seconds, then nothing.
-fn preview(app: &Shared) {
-    let delay = app.borrow().settings.delay_ms.max(500);
-    {
-        let mut app = app.borrow_mut();
-        app.preview_phase = Some((PHASE_BLACKOUT, Instant::now() + Duration::from_millis(delay as u64)));
-        app.blink_on = true;
-        app.refresh_indicator();
+/// How the hero banner's shield and badge look.
+#[derive(Clone, Copy, PartialEq)]
+enum HeroTone {
+    Ok,
+    Warn,
+    Off,
+    Paused,
+}
+
+/// What the camera activity line reports.
+#[derive(Clone, Copy, PartialEq)]
+enum Activity {
+    Idle,
+    Live,
+    Blackout,
+}
+
+/// Everything the hero banner draws. Updated by `refresh_status` and
+/// `refresh_indicator`, then painted by `draw_hero`.
+#[derive(Clone)]
+struct HeroState {
+    title: String,
+    badge: String,
+    cameras: String,
+    activity_text: String,
+    activity: Activity,
+    tone: HeroTone,
+}
+
+impl Default for HeroState {
+    fn default() -> Self {
+        Self {
+            title: "正在检查…".into(),
+            badge: "…".into(),
+            cameras: String::new(),
+            activity_text: String::new(),
+            activity: Activity::Idle,
+            tone: HeroTone::Paused,
+        }
     }
-    let tasks = app.borrow().ui.tasks();
-    let later = Rc::clone(app);
-    tasks.after(Duration::from_millis(delay as u64), move || {
-        later.borrow_mut().preview_phase = Some((PHASE_LIVE, Instant::now() + Duration::from_secs(4)));
-        later.borrow_mut().refresh_indicator();
-    });
+}
+
+/// Colours for the hand-drawn hero banner and preview canvas.
+#[derive(Clone, Copy)]
+struct Palette {
+    hero_top: naui::Color,
+    hero_bottom: naui::Color,
+    border: naui::Color,
+    text: naui::Color,
+    muted: naui::Color,
+    preview_bg: naui::Color,
+    ok: naui::Color,
+    warn: naui::Color,
+    off: naui::Color,
+    paused: naui::Color,
+    activity_live: naui::Color,
+    activity_blackout: naui::Color,
+}
+
+fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            hero_top: naui::Color::rgb(0x27, 0x36, 0x49),
+            hero_bottom: naui::Color::rgb(0x14, 0x1b, 0x25),
+            border: naui::Color::rgb(0x3a, 0x49, 0x5d),
+            text: naui::Color::rgb(0xf3, 0xf6, 0xfb),
+            muted: naui::Color::rgb(0x9d, 0xae, 0xc2),
+            preview_bg: naui::Color::rgb(0x0f, 0x15, 0x1d),
+            ok: naui::Color::rgb(0x3f, 0xb9, 0x50),
+            warn: naui::Color::rgb(0xe3, 0xa0, 0x08),
+            off: naui::Color::rgb(0xd9, 0x53, 0x4f),
+            paused: naui::Color::rgb(0x8b, 0x9c, 0xb0),
+            activity_live: naui::Color::rgb(0xf2, 0xb8, 0x4b),
+            activity_blackout: naui::Color::rgb(0xff, 0x7b, 0x6b),
+        }
+    } else {
+        Palette {
+            hero_top: naui::Color::rgb(0xff, 0xff, 0xff),
+            hero_bottom: naui::Color::rgb(0xec, 0xf3, 0xfb),
+            border: naui::Color::rgb(0xd2, 0xdc, 0xe8),
+            text: naui::Color::rgb(0x1a, 0x24, 0x30),
+            muted: naui::Color::rgb(0x5c, 0x6b, 0x7c),
+            preview_bg: naui::Color::rgb(0xe6, 0xec, 0xf4),
+            ok: naui::Color::rgb(0x1a, 0x7f, 0x37),
+            warn: naui::Color::rgb(0xb2, 0x6a, 0x00),
+            off: naui::Color::rgb(0xc0, 0x39, 0x2b),
+            paused: naui::Color::rgb(0x6b, 0x7a, 0x8c),
+            activity_live: naui::Color::rgb(0xb2, 0x6a, 0x00),
+            activity_blackout: naui::Color::rgb(0xd9, 0x30, 0x25),
+        }
+    }
+}
+
+fn tone_color(tone: HeroTone, pal: &Palette) -> naui::Color {
+    match tone {
+        HeroTone::Ok => pal.ok,
+        HeroTone::Warn => pal.warn,
+        HeroTone::Off => pal.off,
+        HeroTone::Paused => pal.paused,
+    }
+}
+
+/// A rounded rectangle path (sharp corners when `radius` is zero).
+fn rounded_rect_path(x: f64, y: f64, w: f64, h: f64, radius: f64) -> CanvasPath {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let r = radius.max(0.0).min(w / 2.0).min(h / 2.0);
+    if r <= 0.0 {
+        return CanvasPath::new().rect(Rect::new(x, y, w, h));
+    }
+    CanvasPath::new()
+        .move_to(Point::new(x + r, y))
+        .line_to(Point::new(x + w - r, y))
+        .arc(Point::new(x + w - r, y + r), r, -FRAC_PI_2, 0.0)
+        .line_to(Point::new(x + w, y + h - r))
+        .arc(Point::new(x + w - r, y + h - r), r, 0.0, FRAC_PI_2)
+        .line_to(Point::new(x + r, y + h))
+        .arc(Point::new(x + r, y + h - r), r, FRAC_PI_2, PI)
+        .line_to(Point::new(x, y + r))
+        .arc(Point::new(x + r, y + r), r, PI, PI + FRAC_PI_2)
+        .close()
+}
+
+/// Paints the status banner at the top of the window.
+fn draw_hero(painter: &mut Painter, state: &HeroState) {
+    let (w, h) = (painter.width(), painter.height());
+    if w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    let pal = palette(painter.is_dark());
+    let tone = tone_color(state.tone, &pal);
+    let card = rounded_rect_path(0.0, 0.0, w, h, 14.0);
+    painter.fill_path(
+        &card,
+        Gradient::linear(Point::new(0.0, 0.0), Point::new(w, h))
+            .stop(0.0, pal.hero_top)
+            .stop(1.0, pal.hero_bottom),
+    );
+    // A soft glow in the status colour on the right gives the card some depth.
+    painter.fill_path(
+        &card,
+        Gradient::radial(Point::new(w * 0.86, h * 0.45), w * 0.55)
+            .stop_with_opacity(0.0, tone, 0.26)
+            .stop_with_opacity(1.0, tone, 0.0),
+    );
+    painter.stroke_path(&card, pal.border, 1.0);
+
+    // Shield icon: coloured disc, white shield, coloured tick.
+    let cx = 52.0;
+    let cy = h / 2.0;
+    painter.fill_circle(Point::new(cx, cy), 26.0, tone);
+    let shield = [
+        Point::new(cx - 8.5, cy - 11.0),
+        Point::new(cx + 8.5, cy - 11.0),
+        Point::new(cx + 8.5, cy + 1.0),
+        Point::new(cx, cy + 11.0),
+        Point::new(cx - 8.5, cy + 1.0),
+    ];
+    painter.fill_polygon(&shield, naui::Color::WHITE);
+    painter.polyline(
+        &[
+            Point::new(cx - 4.4, cy - 0.4),
+            Point::new(cx - 1.2, cy + 3.2),
+            Point::new(cx + 5.0, cy - 4.4),
+        ],
+        tone,
+        2.6,
+    );
+
+    let tx = 92.0;
+    painter.text("DefinerC", Point::new(tx, 13.0), 22.0, pal.text);
+    painter.text(&state.title, Point::new(tx, 41.0), 15.0, tone);
+    let activity_color = match state.activity {
+        Activity::Idle => pal.muted,
+        Activity::Live => pal.activity_live,
+        Activity::Blackout => pal.activity_blackout,
+    };
+    painter.text(&state.activity_text, Point::new(tx, 62.0), 12.5, activity_color);
+    if w >= 560.0 && !state.cameras.is_empty() {
+        painter.text(&state.cameras, Point::new(tx, 80.0), 11.5, pal.muted);
+    }
+
+    // Status pill in the top right corner.
+    let bw = painter.text_width(&state.badge, 12.0) + 24.0;
+    let bx = (w - 18.0 - bw).max(tx + 120.0);
+    let pill = rounded_rect_path(bx, 14.0, bw, 26.0, 13.0);
+    painter.fill_path(&pill, tone);
+    painter.text(&state.badge, Point::new(bx + 12.0, 21.0), 12.0, naui::Color::WHITE);
 }
 
 fn draw_preview(painter: &mut Painter, bitmap: &Rc<RefCell<Option<Bitmap>>>) {
     let (w, h) = (painter.width(), painter.height());
-    painter.fill_rect(Rect::new(0.0, 0.0, w, h), naui::Color::rgb(0x20, 0x22, 0x28));
+    if w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    let pal = palette(painter.is_dark());
+    let frame = rounded_rect_path(0.0, 0.0, w, h, 10.0);
+    painter.fill_path(&frame, pal.preview_bg);
+    painter.stroke_path(&frame, pal.border, 1.0);
     if let Some(bitmap) = bitmap.borrow().as_ref() {
-        painter.draw_image(bitmap, Rect::new(0.0, 0.0, w, h));
+        let (iw, ih) = bitmap.size();
+        if iw == 0 || ih == 0 {
+            return;
+        }
+        // Letterbox the 16:9 picture inside the canvas.
+        let scale = (w / iw as f64).min(h / ih as f64);
+        let dw = iw as f64 * scale;
+        let dh = ih as f64 * scale;
+        let dx = (w - dw) / 2.0;
+        let dy = (h - dh) / 2.0;
+        painter.save();
+        painter.clip(&frame);
+        painter.draw_image(bitmap, Rect::new(dx, dy, dw, dh));
+        painter.restore();
+    } else {
+        // A quiet camera glyph while no preview is running.
+        let cx = w / 2.0;
+        let cy = h / 2.0;
+        let body = rounded_rect_path(cx - 24.0, cy - 14.0, 48.0, 28.0, 6.0);
+        painter.stroke_path(&body, pal.muted, 1.6);
+        painter.stroke_circle(Point::new(cx, cy), 7.5, pal.muted, 1.6);
     }
 }
 
@@ -835,96 +1163,141 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
     // the tray even with no window on screen.
     winui_extra::keep_running_after_last_window();
 
-    let window = ui.window("DefinerC", 760.0, 660.0)?;
-    window.set_min_size(360.0, 480.0);
+    let window = ui.window("DefinerC", WINDOW_WIDTH, WINDOW_HEIGHT)?;
+    window.set_min_size(MIN_WIDTH, MIN_HEIGHT);
     // A ScrollViewer is what enables mouse-wheel and touch panning on WinUI 3;
-    // without it the content simply overflows the window.
-    // A `Fill` child of a vertical `Stack` gets a `Star` row, which bounds the
-    // ScrollViewer to the window's viewport height; a ScrollViewer placed
-    // directly as the window's child instead grows to its content's height and
-    // never shows a scrollbar.
+    // without it the content simply overflows the window. It is a `Fill` child
+    // of a vertical `Stack` so it gets a bounded height, and `fit_scroll` keeps
+    // it at the real client size in DIP.
     let shell = ui.stack(Orientation::Vertical)?;
     let scroll = ui.scroll()?;
     scroll.set_policy(ScrollPolicy::Never, ScrollPolicy::Auto);
     scroll.set_sizing(Sizing::fill());
     let root = ui.stack(Orientation::Vertical)?;
-    root.set_sizing(Sizing::new().width(Length::Fill));
-    root.set_padding(Padding::symmetric(16.0, 20.0));
-    root.set_spacing(8.0);
+    root.set_sizing(Sizing::fill_width());
+    root.set_align(Align::Fill);
+    root.set_padding(Padding::symmetric(20.0, 24.0));
+    root.set_spacing(14.0);
 
-    let title = ui.label("DefinerC")?;
-    title.set_style(TextStyle::Title);
-    let subtitle = ui.label("摄像头防偷拍提醒")?;
-    subtitle.set_style(TextStyle::Subtitle);
-    subtitle.set_color(TextColor::Secondary);
-    let state_label = ui.label("正在检查…")?;
-    state_label.set_style(TextStyle::Heading);
-    let activity_label = ui.label("")?;
-    let detail_label = ui.label("")?;
-    detail_label.set_style(TextStyle::Caption);
-    detail_label.set_wrap(true);
-    detail_label.set_color(TextColor::Secondary);
+    // Status banner, drawn by hand for a compact and consistent look.
+    let hero_state: Rc<RefCell<HeroState>> = Rc::new(RefCell::new(HeroState::default()));
+    let hero_canvas = ui.canvas()?;
+    hero_canvas.set_sizing(Sizing::new().width(Length::Fill).height(Length::Fixed(104.0)));
+    let hero_drawn = Rc::clone(&hero_state);
+    hero_canvas.on_draw(move |painter| draw_hero(painter, &hero_drawn.borrow()));
+    root.append(&hero_canvas);
 
-    // Camera list + live preview.
-    let cameras_title = ui.label("摄像头状态与预览")?;
-    cameras_title.set_style(TextStyle::Heading);
-    let cameras_row = ui.stack(Orientation::Vertical)?;
-    cameras_row.set_spacing(12.0);
-    // On narrow / portrait touch screens the list and preview stack; on wide
-    // screens they sit side by side.
-    cameras_row.set_breakpoint(Some(Breakpoint::new(700.0, Orientation::Horizontal)));
+    // Two columns on wide windows, one column on narrow ones.
+    let columns = ui.stack(Orientation::Vertical)?;
+    columns.set_sizing(Sizing::fill_width());
+    columns.set_align(Align::Fill);
+    columns.set_spacing(12.0);
+    columns.set_breakpoint(Some(Breakpoint::new(700.0, Orientation::Horizontal)));
+
+    // --- cameras and live preview
+    let cameras_group = ui.group("摄像头与预览")?;
+    cameras_group.set_sizing(Sizing::fill_width());
+    let cameras_inner = ui.stack(Orientation::Vertical)?;
+    cameras_inner.set_sizing(Sizing::fill_width());
+    cameras_inner.set_align(Align::Fill);
+    cameras_inner.set_spacing(10.0);
     let camera_list = ui.stack(Orientation::Vertical)?;
+    camera_list.set_sizing(Sizing::fill_width());
+    camera_list.set_align(Align::Fill);
     camera_list.set_spacing(6.0);
-    camera_list.set_sizing(Sizing::new().width(Length::Fill).min_height(160.0).max_width(340.0));
-    let preview_column = ui.stack(Orientation::Vertical)?;
-    preview_column.set_spacing(4.0);
     let preview_bitmap: Rc<RefCell<Option<Bitmap>>> = Rc::new(RefCell::new(None));
     let preview_canvas = ui.canvas()?;
-    preview_canvas.set_sizing(Sizing::fixed(PREVIEW_WIDTH, PREVIEW_HEIGHT));
+    preview_canvas.set_sizing(Sizing::new().width(Length::Fill).height(Length::Fixed(150.0)));
     let drawn = Rc::clone(&preview_bitmap);
     preview_canvas.on_draw(move |painter| draw_preview(painter, &drawn));
     let preview_label = ui.label("未选择预览")?;
     preview_label.set_style(TextStyle::Caption);
     preview_label.set_color(TextColor::Secondary);
     preview_label.set_wrap(true);
-    preview_column.append(&preview_canvas);
-    preview_column.append(&preview_label);
-    cameras_row.append(&camera_list);
-    cameras_row.append(&preview_column);
+    cameras_inner.append(&camera_list);
+    cameras_inner.append(&preview_canvas);
+    cameras_inner.append(&preview_label);
+    cameras_group.set_child(&cameras_inner);
+    columns.append(&cameras_group);
 
-    // Protection settings.
-    let settings_title = ui.label("保护参数（实时生效）")?;
-    settings_title.set_style(TextStyle::Heading);
+    // --- protection settings
+    let settings_group = ui.group("保护参数（实时生效）")?;
+    settings_group.set_sizing(Sizing::fill_width());
+    let settings_inner = ui.stack(Orientation::Vertical)?;
+    settings_inner.set_sizing(Sizing::fill_width());
+    settings_inner.set_align(Align::Fill);
+    settings_inner.set_spacing(10.0);
     let delay_label = ui.label("延迟打开画面：5.0 秒（0–10 秒）")?;
     let delay_slider = ui.slider(0.0, 10.0)?;
-    delay_slider.set_sizing(touch_sizing());
+    delay_slider.set_sizing(field_sizing());
     let blur_label = ui.label("实时画面高斯模糊：0%")?;
     let blur_slider = ui.slider(0.0, 100.0)?;
-    blur_slider.set_sizing(touch_sizing());
+    blur_slider.set_sizing(field_sizing());
     let fps_label = ui.label("最大 FPS：不限（0 = 不限，1–30）")?;
     let fps_slider = ui.slider(0.0, 30.0)?;
-    fps_slider.set_sizing(touch_sizing());
+    fps_slider.set_sizing(field_sizing());
+    settings_inner.append(&delay_label);
+    settings_inner.append(&delay_slider);
+    settings_inner.append(&blur_label);
+    settings_inner.append(&blur_slider);
+    settings_inner.append(&fps_label);
+    settings_inner.append(&fps_slider);
+    settings_group.set_child(&settings_inner);
+    columns.append(&settings_group);
+    root.append(&columns);
 
+    // --- general switches
+    let general_group = ui.group("常规")?;
+    general_group.set_sizing(Sizing::fill_width());
+    let general_inner = ui.stack(Orientation::Vertical)?;
+    general_inner.set_sizing(Sizing::fill_width());
+    general_inner.set_align(Align::Fill);
+    general_inner.set_spacing(12.0);
+    general_inner.set_breakpoint(Some(Breakpoint::new(620.0, Orientation::Horizontal)));
+    let autostart_toggle = ui.toggle("开机自动启动（隐藏在托盘）")?;
+    autostart_toggle.set_sizing(Sizing::new().min_height(TOUCH_HEIGHT));
+    let pause_toggle = ui.toggle("暂停保护（画面直接放行）")?;
+    pause_toggle.set_sizing(Sizing::new().min_height(TOUCH_HEIGHT));
+    general_inner.append(&autostart_toggle);
+    general_inner.append(&pause_toggle);
+    general_group.set_child(&general_inner);
+    root.append(&general_group);
+
+    // --- actions: one row on wide windows, a column on narrow ones
     let row = ui.stack(Orientation::Vertical)?;
-    row.set_spacing(8.0);
-    row.set_breakpoint(Some(Breakpoint::new(520.0, Orientation::Horizontal)));
+    row.set_sizing(Sizing::fill_width());
+    row.set_align(Align::Fill);
+    row.set_spacing(10.0);
+    row.set_breakpoint(Some(Breakpoint::new(620.0, Orientation::Horizontal)));
     let install_button = ui.button("安装保护…")?;
+    install_button.set_role(ButtonRole::Primary);
     install_button.set_tooltip(Some("给这台电脑的每个摄像头装上保护（需要管理员确认）"));
-    install_button.set_sizing(touch_sizing());
     let uninstall_button = ui.button("卸载保护并退出")?;
     uninstall_button.set_tooltip(Some("移除保护（需要管理员确认），然后关闭 DefinerC"));
-    uninstall_button.set_sizing(touch_sizing());
     let refresh_button = ui.button("刷新")?;
-    refresh_button.set_sizing(touch_sizing());
-    row.append(&install_button);
-    row.append(&uninstall_button);
-    row.append(&refresh_button);
+    refresh_button.set_tooltip(Some("重新读取保护状态与摄像头列表"));
+    let preview_button = ui.button("预览指示器")?;
+    preview_button.set_tooltip(Some("在屏幕左上角演示一遍黑屏警告与红点"));
+    let quit_button = ui.button("退出")?;
+    quit_button.set_tooltip(Some("完全退出 DefinerC（保护继续生效）"));
+    for button in [
+        &install_button,
+        &uninstall_button,
+        &refresh_button,
+        &preview_button,
+        &quit_button,
+    ] {
+        button.set_sizing(field_sizing());
+        row.append(button);
+    }
+    root.append(&row);
 
-    let autostart_toggle = ui.toggle("开机自动启动（隐藏在托盘）")?;
-    autostart_toggle.set_sizing(touch_sizing());
-    let pause_toggle = ui.toggle("暂停保护（画面直接放行）")?;
-    pause_toggle.set_sizing(touch_sizing());
+    let message_label = ui.label("")?;
+    message_label.set_wrap(true);
+    message_label.set_color(TextColor::Danger);
+    root.append(&message_label);
 
+    // --- details and log, collapsed by default to keep the page calm
     let explain = ui.label(
         "受保护的摄像头在每次打开时先按设定延迟显示纯黑画面，延迟结束后再按高斯模糊百分比和最大 FPS 处理实时画面；\
          屏幕左上角同时闪烁红色感叹号并显示淡红色圆点。预览使用摄像头本身的输出，因此看到的就是其他程序看到的画面。",
@@ -932,51 +1305,29 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
     explain.set_wrap(true);
     explain.set_style(TextStyle::Caption);
     explain.set_color(TextColor::Secondary);
-
-    let bottom = ui.stack(Orientation::Vertical)?;
-    bottom.set_spacing(8.0);
-    bottom.set_breakpoint(Some(Breakpoint::new(520.0, Orientation::Horizontal)));
-    let preview_button = ui.button("预览指示器")?;
-    preview_button.set_sizing(touch_sizing());
-    let quit_button = ui.button("退出")?;
-    quit_button.set_sizing(touch_sizing());
-    bottom.append(&preview_button);
-    bottom.append(&quit_button);
-
-    let message_label = ui.label("")?;
-    message_label.set_wrap(true);
-    message_label.set_color(TextColor::Danger);
-
+    let detail_label = ui.label("")?;
+    detail_label.set_style(TextStyle::Caption);
+    detail_label.set_wrap(true);
+    detail_label.set_color(TextColor::Secondary);
     let log_title = ui.label("最近记录")?;
-    log_title.set_style(TextStyle::Caption);
-    log_title.set_color(TextColor::Secondary);
+    log_title.set_style(TextStyle::Heading);
     let log_label = ui.label("")?;
     log_label.set_style(TextStyle::Caption);
     log_label.set_wrap(true);
     log_label.set_color(TextColor::Secondary);
+    let more_inner = ui.stack(Orientation::Vertical)?;
+    more_inner.set_sizing(Sizing::fill_width());
+    more_inner.set_align(Align::Fill);
+    more_inner.set_spacing(8.0);
+    more_inner.append(&explain);
+    more_inner.append(&detail_label);
+    more_inner.append(&log_title);
+    more_inner.append(&log_label);
+    let more = ui.expander("详情与最近记录")?;
+    more.set_sizing(Sizing::fill_width());
+    more.set_child(&more_inner);
+    root.append(&more);
 
-    root.append(&title);
-    root.append(&subtitle);
-    root.append(&state_label);
-    root.append(&activity_label);
-    root.append(&detail_label);
-    root.append(&cameras_title);
-    root.append(&cameras_row);
-    root.append(&settings_title);
-    root.append(&delay_label);
-    root.append(&delay_slider);
-    root.append(&blur_label);
-    root.append(&blur_slider);
-    root.append(&fps_label);
-    root.append(&fps_slider);
-    root.append(&row);
-    root.append(&autostart_toggle);
-    root.append(&pause_toggle);
-    root.append(&explain);
-    root.append(&message_label);
-    root.append(&log_title);
-    root.append(&log_label);
-    root.append(&bottom);
     scroll.set_child(&root);
     shell.append(&scroll);
     window.set_child(&shell);
@@ -991,6 +1342,7 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
             // SAFETY: read on the UI thread that owns the window.
             unsafe { native.WindowHandle() }.ok()
         });
+    fit_initial_window(&window, hwnd);
 
     let app = Rc::new(RefCell::new(App {
         ui: ui.clone(),
@@ -1002,8 +1354,9 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         preview_sender: None,
         after_script: None,
         visible: false,
-        state_label: state_label.clone(),
-        activity_label: activity_label.clone(),
+        hero_state: Rc::clone(&hero_state),
+        hero_canvas: hero_canvas.clone(),
+        scroll: scroll.clone(),
         message_label: message_label.clone(),
         detail_label: detail_label.clone(),
         log_label: log_label.clone(),
@@ -1029,6 +1382,7 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         preview_label: preview_label.clone(),
         preview: None,
         preview_link: None,
+        preview_id: 0,
         clients: HashMap::new(),
         phase: PHASE_IDLE,
         blink_on: false,
@@ -1061,9 +1415,9 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
     // Preview frames from the capture thread.
     let frame_app = Rc::clone(&app);
     let frame_later = Rc::clone(&later);
-    let frame_sender = ui.tasks().channel(move |frame| {
+    let frame_sender = ui.tasks().channel(move |message: (u64, preview::Frame)| {
         with(Rc::clone(&frame_app), Rc::clone(&frame_later), move |app| {
-            app.on_preview_frame(frame)
+            app.on_preview_frame(message)
         })
     });
     app.borrow_mut().preview_sender = Some(frame_sender);
@@ -1171,10 +1525,8 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
     {
         let app = Rc::clone(&app);
         let later = Rc::clone(&later);
-        let preview_app = Rc::clone(&app);
         preview_button.on_click(move || {
-            let target = Rc::clone(&preview_app);
-            with(Rc::clone(&app), Rc::clone(&later), move |_| preview(&target))
+            with(Rc::clone(&app), Rc::clone(&later), |app| app.preview_indicator())
         });
     }
     {
@@ -1206,12 +1558,14 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         app.refresh_status();
         app.refresh_indicator();
     }
+    // Registered even for a hidden start: the first tray click opens the
+    // window and needs the ScrollViewer fitted to the real client size.
+    let scroll_resize = scroll.clone();
+    window.on_resize(move |_| fit_scroll(&scroll_resize, hwnd));
     if !hidden || app.borrow().tray.is_none() {
         app.borrow_mut().visible = true;
         window.show();
         fit_scroll(&scroll, hwnd);
-        let scroll_resize = scroll.clone();
-        window.on_resize(move |_| fit_scroll(&scroll_resize, hwnd));
     }
     // The first run installs the protection by itself: one Windows
     // confirmation, nothing else on screen. (A camera that shows up without
