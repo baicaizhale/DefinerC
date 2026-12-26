@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/definerc-cam",
+    "crates/definerc",
+    "crates/cam-harness",
+    "crates/cam-probe",
+    "crates/definerc-core",
+    "crates/definerc-dmft",
+    "crates/dmft-harness",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1

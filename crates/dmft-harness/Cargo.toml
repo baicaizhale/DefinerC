@@ -1,0 +1,30 @@
+[package]
+name = "dmft-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dmft-harness"
+path = "src/main.rs"
+
+[dependencies]
+definerc-dmft = { path = "../definerc-dmft" }
+definerc-core = { path = "../definerc-core" }
+windows-core = "0.62"
+windows-implement = "0.60"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+] }
