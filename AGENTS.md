@@ -1,0 +1,130 @@
+# AGENTS.md — DefinerC 开发交接文档
+
+面向参与 DefinerC 开发、维护与二次分发的人员（包括 AI 编码 Agent）。本文件随公开仓库发布，仅记录架构、工程约定、可复现的操作与已验证的技术坑。
+
+## 1. 项目简介
+
+DefinerC 是 Windows 摄像头防偷拍工具。它通过 **Device MFT（DMFT）** 插入 Windows 摄像头管线（Frame Server / DTM 加载），因此任意程序打开摄像头时都会先看到黑屏，随后才放行画面：
+
+- 黑屏延迟：0–10 秒可配置。
+- 高斯模糊：0–100% 可配置（黑屏结束后叠加）。
+- 最大 FPS：通过重复上一帧定格实现。
+- 主程序：WinUI 3（`naui 0.21`）托盘程序，提供摄像头状态、实时预览、参数滑块、安装/卸载保护、开机自启与状态指示器（HUD）。
+- 状态管道：`\\.\pipe\DefinerCCameraState`，上报/聚合相机状态：`BLACKOUT(1) > LIVE(2) > IDLE(0)`。
+- 共享配置：`%ProgramData%\DefinerC\settings.json`，形如 `{"version":1,"delay_ms":5000,"blur_pct":0,"max_fps":0}`；DMFT 每 500ms 重读配置并检查 `dmft.off` 暂停开关。
+- 后台日志：`%TEMP%\DefinerC-ui.log`、`DefinerC-startup.log`、`DefinerC-script.log`、`DefinerC-preview.log`、`%ProgramData%\DefinerC\dmft.log`。
+
+## 2. 架构
+
+```
+应用程序 ──► Frame Server / DTM ──► DefinerC DMFT (definerc_dmft.dll) ──► 摄像头驱动
+                                          │  读取 settings.json / dmft.off
+                                          │  通过命名管道上报相机状态
+                                          ▼
+                        DefinerC.exe (WinUI 3 托盘 + HUD + 预览)
+                              │  安装/卸载脚本、开机自启、更新检查
+                              ▼
+                 静态发布源 (install.ps1 + manifest.json + 版本化 zip)
+```
+
+主程序可执行文件与 Windows App SDK 运行库一起分发，支持便携部署；保护组件是独立 DLL，由安装脚本复制到 `%ProgramData%\DefinerC` 并注册为 COM 类，插入到每个可用摄像头的 `CameraDeviceMftCLSIDChain`。这样即使移动或删除程序目录，保护仍然生效。
+
+## 3. 目录结构
+
+```
+Cargo.toml                  workspace: definerc-cam / definerc / cam-harness /
+                            cam-probe / definerc-core / definerc-dmft / dmft-harness
+.cargo/config.toml          target-dir = "target"
+crates/definerc-core        config/blur/black/log/report/sys（共享核心与单测）
+crates/definerc-dmft        DMFT COM 实现（transform.rs 状态机、pin.rs、lib.rs）
+crates/definerc             WinUI 3 托盘主程序（main.rs、preview.rs、tray.rs、hud.rs、
+                            pipe.rs、status.rs、autostart.rs、build.rs、winui_extra.rs）
+crates/definerc-cam         虚拟摄像头（不在主流程）
+crates/cam-harness / cam-probe / dmft-harness   诊断与回归工具
+scripts/dmft-install.ps1 / dmft-uninstall.ps1 / dmft-status.ps1 / *.cmd
+scripts/install.ps1         最终用户一键安装脚本
+scripts/dev/make-package.ps1 / make-release.ps1 / make-icons.py
+dist/                       构建产物（已 gitignore）
+```
+
+`.gitignore` 排除：`/target/ /.deps/ /.ref/ /.scratch/ /.workbuddy-ai/ /dist/ /logs/ /.wrangler/ *.pdb`。
+
+## 4. 构建与命令
+
+```powershell
+cargo check --workspace
+cargo test -p definerc-core
+cargo build --release -p definerc -p definerc-dmft
+
+# 打包可移植目录与 zip（需要先复制 DMFT DLL）
+cp target/release/definerc_dmft.dll dist/dmft/definerc_dmft.dll
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dev\make-package.ps1 -Profile release
+
+# 生成发布托管目录（install.ps1 + manifest.json + 版本化 zip + _headers）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dev\make-release.ps1
+
+# 安装 / 卸载 / 查看保护状态（安装与卸载需要管理员权限）
+powershell -ExecutionPolicy Bypass -File scripts\dmft-install.ps1 -Force
+powershell -ExecutionPolicy Bypass -File scripts\dmft-uninstall.ps1
+powershell -ExecutionPolicy Bypass -File scripts\dmft-status.ps1
+```
+
+产物：`target\release\DefinerC.exe`、`target\release\definerc_dmft.dll`、`dist\DefinerC-win-x64\`、`dist\DefinerC-win-x64.zip`。便携包布局为：
+
+```
+DefinerC.exe + Windows App SDK 运行库
+scripts\dmft-install.ps1, dmft-uninstall.ps1
+dist\dmft\definerc_dmft.dll
+```
+
+主程序 `status::home()` 会从 exe 所在目录向上查找 `scripts\dmft-install.ps1`，因此保持此布局即可从任意目录运行。
+
+安装后若 Frame Server 仍加载旧 DLL，需要 `Restart-Service FrameServer -Force`（管理员）或等相机相关进程重启；通常停掉后首次打开摄像头会自动拉起。`dmft-install.ps1 -NoRestart` 可跳过服务重启。
+
+## 5. 安装与发布体系
+
+- `scripts/install.ps1`：默认把程序安装到 `D:\DefinerC`（`-InstallDir` 可改），支持本地 zip（`-ZipPath`）或远程 `manifest.json` + 版本化 zip；下载后校验 SHA256，提权运行 `scripts\dmft-install.ps1 -Force` 安装保护，再启动托盘程序。重复运行即更新。支持 `-DryRun`、`-NoInstallProtection`、`-NoRestartFrameServer`、`-NoLaunch`。
+- `scripts/dev/make-release.ps1`：构建并生成 `dist\release\`，包含烘焙了 `-BaseUrl` 的 `install.ps1`、`manifest.json`（版本、build 号、zipUrl、sha256、size）、`packages\DefinerC-<version>.zip` 与 `_headers`（manifest/install 用 `no-store`，packages 用 `immutable`）。`-Upload` 支持 Pages、Workers 静态资源与 R2；Pages 首次部署会自动通过 REST API 创建项目。
+- 默认更新源为 `https://update.definerc.baicaizhale.cn`，可用 `-BaseUrl` 覆盖；也可以在 Cloudflare Pages 上自建部署后用新域名重新生成发布目录。
+- 托管要点：通过 Pages REST API 添加自定义域名**不会**自动创建 DNS 记录，需要另行添加指向 `<project>.pages.dev` 的 CNAME；证书签发前域名处于 `pending`、HTTPS 握手失败属正常现象。
+- 认证：长期自动化部署使用带最小权限的 Cloudflare API Token（可设 `No expiration`），通过 `CLOUDFLARE_API_TOKEN` 和 `CLOUDFLARE_ACCOUNT_ID` 环境变量提供给 wrangler；浏览器 OAuth 登录会过期，不适合无人值守发布。凭据只放环境变量，切勿写入仓库。
+- `irm <url>/install.ps1 | iex` 无法传参；需要自定义参数时先取脚本文本再以 scriptblock 执行：`& ([scriptblock]::Create((irm <url>/install.ps1))) -InstallDir ...`。
+- 脚本文件保持纯 ASCII：Windows PowerShell 5.1 读取无 BOM 的 UTF-8 中文会乱码。
+
+## 6. 关键设计与已踩技术坑
+
+- **`IMFDeviceTransform::GetStreamIDs`**：DTM 会对**输入轴**传 `(0, NULL)` 表示跳过，输出轴仍传 `1 + 有效指针`。两轴必须独立判断；返回 `MF_E_BUFFERTOOSMALL (0xC00D36B1)` 会让 Windows 相机报 `0xA00F429F <WindowShowFailed>`。已修复并保留诊断日志。
+- **WinUI 3 / naui 布局**：`ScrollViewer` 必须是垂直 `Stack` 的 `Fill` 子项才有高度约束。主程序结构为 `shell(stack) → scroll(Never/Auto, fill) → root`，并在 `window.show()` / `on_resize` 用 `GetClientRect / (GetDpiForWindow / 96)` 调 `fit_scroll()` 设置 DIP 尺寸。
+- **滑块与按钮尺寸**：滑块控件必须用 `field_sizing()`（`Fill` 宽 + `min_height(44.0)`）；若被挤到窄列会出现"只能停在 0/100"的假象。
+- **响应式布局**：`Breakpoint::new(700, Horizontal)` 在宽窗口切双列、窄窗口切单列；`hero_canvas` 为手绘渐变状态卡，配色由 `palette(painter.is_dark())` 提供。
+- **HUD 初始可见性**：WinUI 3 窗口创建即显示且默认尺寸约 1280×744 并置顶；`Hud::new` 创建后必须立刻 `Hide()` 并 `MoveAndResize(1×1)`，否则启动瞬间屏幕上会出现黑色遮挡块。
+- **UI 回调重入**：`with(app, later, …)` 已持有 `App` 的可变借用，回调内部不能再 `app.borrow_mut()`，否则在 `extern "system"` 上 panic 会直接 abort。延迟/定时操作应使用 `App::preview_indicator` 的方式，从 `self.ctx` 取 `(app, later)` 再经 `with(...)` 调度。
+- **Win32 回调重入**：`Shell_NotifyIconW` / `DestroyWindow` 会同步回调 `window_proc`；`tray.rs` 全程使用 `try_borrow` 并先复制 `nid` 再调 API，`window_proc` 整体 `catch_unwind`。
+- **退出卡顿**：不要在 UI 线程 `join` 预览线程或调 `MFShutdown`；`Preview::signal_stop()` 仅置标志并 detach，退出顺序 `hud.hide()` → `hud.close()` → `tray.remove()` → `ui.quit()`。
+- **实时预览解码**：`Frame` 带会话 id，`on_preview_frame` 丢弃 id 不匹配的帧。不要信任 `MF_MT_DEFAULT_STRIDE`（可能缺失或与实际格式不符），`effective_stride()` 按缓冲区长度推导步幅；RGB32 每行是 `w * 4` 字节而非 `w`。首帧解码结果写 `%TEMP%\DefinerC-preview.log`。
+- **MJPG 黑屏期**：无法原地涂黑的 MJPG 帧采用丢帧（日志 `dropping frames during blackout`）；颜色流优先协商未压缩格式。
+- **DMFT DLL 同步**：改动 DMFT 后要同步 `target/release/definerc_dmft.dll`、`dist/dmft/`、`dist/DefinerC-win-x64/dist/dmft/` 与已安装的 `%ProgramData%\DefinerC\`；对比 sha256 并核对 `dmft.log` 时间戳确认加载的是新版本。
+- **命名约定**：`DefinerC`（产品名）、`definerc`（crate/路径）、`DEFINERC`（环境变量前缀）。CLSID GUID `{20195221-D3E8-4105-9AAB-877ABFEF000E}` 与虚拟摄像头 `"PEEP"` 魔数 `0x5045_4550` 保持不变。
+- **`config.rs` 单测**：使用纯函数 `parse(&str)`，不要直接读 `%ProgramData%`（会被本机设置污染）。
+
+## 7. 测试与验证
+
+- **核心单测**：`cargo test -p definerc-core`。
+- **相机参考客户端**：`cam-probe` 以普通 Media Foundation 应用方式打开摄像头并统计黑帧/首帧转亮时间，用于验证 DMFT 状态机。
+- **GUI 自动化**：可用 Python `comtypes` 调用 `UIAutomationCore.dll` 枚举控件并操作：`InvokePattern(10000)`、`TogglePattern(10015)`、`RangeValuePattern(10003)`、`ExpandCollapsePattern(10005)`。截图请使用 `PrintWindow(hwnd, hdc, 2)`（`BitBlt` 抓不到 WinUI 3 内容），抓屏进程先 `SetProcessDpiAwareness(2)` 以避免 DPI 虚拟化裁切。
+- **安装流程验证**：`install.ps1 -DryRun` 可无副作用检查全流程；`-ZipPath ... -NoInstallProtection -NoLaunch` 可离线验证解压、哈希与文件复制。
+
+## 8. 已知限制与后续方向
+
+- 真机触屏手势、低分辨率下窗口收口未完全验证。
+- `dmft-harness` 第二轮像素判定报 `live frame 0.00s after the first frame`：DMFT 日志显示两轮各 151 黑帧、约 5.068s 转 live，工具侧判定逻辑仍待核对。
+- MJPG 黑屏期丢帧而非涂黑，与纯黑画面描述存在偏差。
+- `dmft-install.ps1 -NoRestart` 已实现但尚未在管理员环境实测。
+- 应用内自动更新规划中：主程序（位于用户可写目录）可免 UAC 后台静默替换并重启；DMFT DLL 被相机管线加载，变更时需一次 UAC 完成安装与 Frame Server 重启。建议用本地 HTTP 服务模拟 `manifest.json` 验证下载、校验、替换、重启整条链路；正式发布包建议增加离线签名校验，而不仅是 SHA256。
+
+## 9. 贡献约定
+
+- 改动前先阅读对应源码；`crates/definerc-cam` 与 `cam-harness` / `cam-probe` / `dmft-harness` 不在主流程内，修改前先确认影响范围。
+- 安装/卸载脚本会写 HKLM 并重启相机 Frame Server，测试时注意是否有程序正在使用摄像头。
+- Windows 下建议使用 PowerShell 运行 `git` 提交（GPG 签名可正常工作）；不要关闭签名校验或跳过 hooks。
+- `.workbuddy-ai/` 是本地工作区数据目录（已 gitignore），清理工作区时请勿误删。
