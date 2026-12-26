@@ -8,8 +8,8 @@
         _headers               no-store for manifest/installer, immutable packages
 
 .PARAMETER BaseUrl
-    Public base URL where these files will be served. For Pages it defaults to
-    https://<Project>.pages.dev.
+    Public base URL where these files will be served. Defaults to the
+    canonical DefinerC update host (https://update.definerc.baicaizhale.cn).
 
 .PARAMETER Upload
     Upload with wrangler (needs wrangler login or CLOUDFLARE_API_TOKEN).
@@ -38,7 +38,8 @@ $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location -LiteralPath $root
 
 if (-not $BaseUrl) {
-    $BaseUrl = "https://$Project.pages.dev"
+    # Canonical update host; override with -BaseUrl to publish elsewhere.
+    $BaseUrl = 'https://update.definerc.baicaizhale.cn'
 }
 $BaseUrl = $BaseUrl.TrimEnd('/')
 
