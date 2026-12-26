@@ -1,0 +1,231 @@
+<#
+.SYNOPSIS
+    One-command installer for DefinerC: downloads the package into
+    D:\DefinerC, installs the camera protection (elevated) and starts the app.
+
+.EXAMPLE
+    # One-liner (after the release host is up):
+    powershell -ExecutionPolicy Bypass -Command "irm https://<host>/install.ps1 | iex"
+
+    # With custom options:
+    & ([scriptblock]::Create((irm https://<host>/install.ps1))) -InstallDir D:\DefinerC
+
+    # Offline / local test from a zip already on disk:
+    powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -ZipPath dist\DefinerC-win-x64.zip -NoInstallProtection -NoLaunch
+
+.NOTES
+    ASCII only on purpose: Windows PowerShell 5.1 misreads UTF-8 without BOM.
+#>
+[CmdletBinding()]
+param(
+    [string]$InstallDir = 'D:\DefinerC',
+    [string]$BaseUrl = '__DEFINERC_BASE_URL__',
+    [string]$ZipPath = '',
+    [string]$ExpectedSha256 = '',
+    [switch]$NoInstallProtection,
+    [switch]$NoRestartFrameServer,
+    [switch]$NoLaunch,
+    [switch]$DryRun
+)
+
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = 'SilentlyContinue'
+
+function Say([string]$message, [string]$color = 'Gray') {
+    Write-Host $message -ForegroundColor $color
+}
+function Fail([string]$message) {
+    Write-Host "ERROR: $message" -ForegroundColor Red
+    exit 1
+}
+function Test-Admin {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    (New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Copy one file, tolerating a file that another process still has open (rename
+# it aside first, then write the new file in place).
+function Copy-OneFile([string]$src, [string]$dest) {
+    $destDir = Split-Path -Parent $dest
+    if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
+    try {
+        Copy-Item -LiteralPath $src -Destination $dest -Force -ErrorAction Stop
+    } catch {
+        if (-not (Test-Path -LiteralPath $dest)) { throw }
+        $aside = "$dest.old.$PID"
+        Move-Item -LiteralPath $dest -Destination $aside -Force -ErrorAction Stop
+        Copy-Item -LiteralPath $src -Destination $dest -Force -ErrorAction Stop
+    }
+}
+
+function Copy-Tree([string]$srcDir, [string]$destDir) {
+    if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
+    foreach ($item in @(Get-ChildItem -LiteralPath $srcDir -Force)) {
+        $target = Join-Path $destDir $item.Name
+        if ($item.PSIsContainer) {
+            Copy-Tree $item.FullName $target
+        } else {
+            Copy-OneFile $item.FullName $target
+        }
+    }
+}
+
+# Normalize BaseUrl (trim trailing slash, ignore unbaked placeholder).
+$BaseUrl = $BaseUrl.Trim().TrimEnd('/')
+if ($BaseUrl -eq '__DEFINERC_BASE_URL__') { $BaseUrl = '' }
+
+if ([string]::IsNullOrWhiteSpace($InstallDir)) { Fail 'InstallDir must not be empty.' }
+$InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+if ($InstallDir.Length -le 3 -or $InstallDir -eq $env:SystemDrive.TrimEnd(':')) {
+    Fail "Refusing to install directly into a drive root: $InstallDir"
+}
+
+Say "DefinerC installer -> $InstallDir" 'Cyan'
+
+$work = Join-Path $env:TEMP ("DefinerC-setup\" + [Guid]::NewGuid().ToString('N'))
+$zipFile = $ZipPath
+$version = 'local'
+$sha = $ExpectedSha256
+
+if (-not $zipFile) {
+    if (-not $BaseUrl) { Fail 'No -BaseUrl set and no -ZipPath given (or pass -ZipPath for a local install).' }
+    $manifestUrl = "$BaseUrl/manifest.json"
+    Say "Reading manifest: $manifestUrl"
+    if (-not $DryRun) {
+        try {
+            $manifest = Invoke-RestMethod -Uri $manifestUrl -UseBasicParsing -TimeoutSec 30 -Headers @{ 'Cache-Control' = 'no-cache' }
+        } catch {
+            Fail "Cannot read manifest: $($_.Exception.Message)"
+        }
+        if (-not $manifest.sha256) { Fail 'manifest.json has no sha256.' }
+        $rel = if ($manifest.zipUrl) { [string]$manifest.zipUrl } else { 'packages/DefinerC-win-x64.zip' }
+        $zipUrl = if ($rel -match '^https?://') { $rel } else { "$BaseUrl/" + $rel.TrimStart('/') }
+        if ($manifest.version) { $version = [string]$manifest.version }
+        $sha = [string]$manifest.sha256
+        $zipFile = Join-Path $work 'download.zip'
+        New-Item -ItemType Directory -Path $work -Force | Out-Null
+        Say "Downloading $zipUrl"
+        try {
+            Invoke-WebRequest -Uri $zipUrl -OutFile $zipFile -UseBasicParsing -TimeoutSec 600 -Headers @{ 'Cache-Control' = 'no-cache' }
+        } catch {
+            Fail "Download failed: $($_.Exception.Message)"
+        }
+    } else {
+        $zipUrl = "$BaseUrl/packages/<version>.zip"
+        Say "(DryRun) Would download $zipUrl and check sha256"
+        $zipFile = ''
+    }
+} elseif (-not (Test-Path -LiteralPath $zipFile -PathType Leaf)) {
+    Fail "Zip not found: $zipFile"
+} else {
+    $zipFile = [IO.Path]::GetFullPath($zipFile)
+}
+
+if ($zipFile -and (Test-Path -LiteralPath $zipFile)) {
+    $actual = (Get-FileHash -LiteralPath $zipFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($sha -and $sha.ToLowerInvariant() -ne $actual) {
+        Fail "SHA256 mismatch: expected $sha, got $actual"
+    }
+    Say "SHA256 ok: $actual"
+
+    $extractDir = Join-Path $work 'extract'
+    New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+    Say 'Extracting...'
+    Expand-Archive -LiteralPath $zipFile -DestinationPath $extractDir -Force
+
+    # Package layout: either DefinerC.exe at the root, or inside a single folder.
+    $payload = $extractDir
+    if (-not (Test-Path -LiteralPath (Join-Path $payload 'DefinerC.exe'))) {
+        $inner = @(Get-ChildItem -LiteralPath $extractDir -Directory)
+        if ($inner.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $inner[0].FullName 'DefinerC.exe'))) {
+            $payload = $inner[0].FullName
+        } else {
+            Fail 'The zip does not contain DefinerC.exe in the expected place.'
+        }
+    }
+    $scriptDmft = Join-Path $payload 'scripts\dmft-install.ps1'
+    $dllDmft = Join-Path $payload 'dist\dmft\definerc_dmft.dll'
+    if (-not $NoInstallProtection -and -not (Test-Path -LiteralPath $scriptDmft)) {
+        Fail "The zip does not contain scripts\dmft-install.ps1."
+    }
+    if (-not $NoInstallProtection -and -not (Test-Path -LiteralPath $dllDmft)) {
+        Fail "The zip does not contain dist\dmft\definerc_dmft.dll."
+    }
+
+    if ($DryRun) {
+        Say "(DryRun) Would copy $payload -> $InstallDir"
+    } else {
+        # Stop only instances running from the target folder so we do not kill
+        # a program the user started elsewhere on purpose.
+        $targetPrefix = $InstallDir.TrimEnd('\') + '\'
+        $running = @(Get-Process -Name 'DefinerC' -ErrorAction SilentlyContinue | Where-Object {
+            try { $_.Path -and ($_.Path.StartsWith($targetPrefix, [StringComparison]::OrdinalIgnoreCase)) } catch { $false }
+        })
+        foreach ($p in $running) {
+            Say "Stopping running instance from $InstallDir (PID $($p.Id))..."
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Milliseconds 500
+
+        Copy-Tree $payload $InstallDir
+        $meta = [ordered]@{
+            version     = $version
+            sha256      = $actual
+            installedAt = (Get-Date).ToString('o')
+        }
+        [IO.File]::WriteAllText((Join-Path $InstallDir 'version.json'), ($meta | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
+        Say "Files copied to $InstallDir" 'Green'
+    }
+} elseif (-not $DryRun) {
+    Fail 'No package was obtained.'
+}
+
+# Install protection (writes HKLM, so it always runs elevated).
+$dmftScript = Join-Path $InstallDir 'scripts\dmft-install.ps1'
+if ($NoInstallProtection) {
+    Say 'Skipping protection install (-NoInstallProtection).'
+} else {
+    $argList = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dmftScript`" -Force"
+    if ($NoRestartFrameServer) { $argList += ' -NoRestart' }
+    if ($DryRun) {
+        $how = if (Test-Admin) { 'directly (already elevated)' } else { 'via UAC (Start-Process -Verb RunAs)' }
+        Say "(DryRun) Would run dmft-install.ps1 -Force $how`: $argList"
+    } else {
+        Say 'Installing camera protection (one UAC prompt may appear, plus a HIPS allow prompt if your security software asks)...' 'Yellow'
+        if (Test-Admin) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $dmftScript -Force
+            $code = $LASTEXITCODE
+        } else {
+            try {
+                $proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argList -WindowStyle Hidden -Wait -PassThru
+                $code = $proc.ExitCode
+            } catch {
+                Fail "Could not start the elevated protection installer (UAC cancelled?): $($_.Exception.Message)"
+            }
+        }
+        if ($code -ne 0) {
+            Say "Protection installer exited with code $code. The files are in $InstallDir; you can retry from the app's 'Install protection...' button." 'Yellow'
+        } else {
+            Say 'Camera protection installed.' 'Green'
+        }
+    }
+}
+
+$exe = Join-Path $InstallDir 'DefinerC.exe'
+if (-not $NoLaunch) {
+    if ($DryRun) {
+        Say "(DryRun) Would launch $exe"
+    } elseif (Test-Path -LiteralPath $exe) {
+        # Never launch elevated from an elevated installer: drop to the user
+        # session by starting normally from a non-elevated context only.
+        if (Test-Admin) {
+            Say 'Skipping auto-launch because the installer is elevated (start it normally as a user).'
+        } else {
+            Start-Process -FilePath $exe -WorkingDirectory $InstallDir
+            Say "Started $exe" 'Green'
+        }
+    }
+}
+
+Say "Done. Re-run the same one-liner later to update to the newest version." 'Cyan'
