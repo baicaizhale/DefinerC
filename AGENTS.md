@@ -123,6 +123,7 @@ dist\dmft\definerc_dmft.dll
 - `dmft-install.ps1 -NoRestart` 已实现但尚未在管理员环境实测。
 - 应用内自动更新已实现（`updater.rs`）：启动 30s 后及**每小时**在后台读取 `manifest.json`，仅当版本号更高时下载 zip 并校验 SHA256，下载结果写入 `%TEMP%\DefinerC-update\ready.json`，失败只记录 `%TEMP%\DefinerC-update.log`，不弹窗、不抢焦点、不弹主窗口、界面没有任何更新提示或按钮。摄像头正被使用时推迟到下一次检查。
 - 若 `manifest.json` 的 `dmftSha256` 与已安装的 `%ProgramData%\DefinerC\definerc_dmft.dll` 不一致，自动更新通过 `ShellExecuteExW(runas)` 对自身 exe 弹**唯一一次 UAC**，以 `--apply-update-elevated` 启动隐藏提权副本：解压替换文件、用 Win32 直接覆盖 DMFT DLL 并停止 FrameServer 服务（不拉起 PowerShell，因此没有额外脚本窗口或安全软件脚本提示），完成后写 `%TEMP%\DefinerC-update\done` 并由非提权的 `--wait-update` 副本带 `--hidden` 重新拉起主程序。其余情况走普通 `--apply-update`，全程无任何窗口。正式发布包若要防托管被篡改，建议增加离线签名校验，而不仅是 SHA256。
+- 主界面的「安装保护…」「卸载保护并退出」自 0.1.7 起同样改为**自身 exe 提权 + 纯 Win32**（`protection.rs`，`--install-protection` / `--uninstall-protection`），不再启动隐藏 PowerShell：只弹一次 UAC，避免第三方安全软件拦截脚本宿主导致 `0x80070005`；`scripts/dmft-install.ps1`、`dmft-uninstall.ps1` 保留供管理员终端手动使用。
 - 自动更新测试开关：`DEFINERC_NO_UPDATE=1` 关闭后台检查，`DEFINERC_UPDATE_URL` 指向自定义 `manifest.json`（如本地 HTTP 服务）。`updater.rs` 内含回环 HTTP 单测，覆盖版本比较、JSON 解析、下载与 SHA256 校验。
 
 ## 9. 贡献约定

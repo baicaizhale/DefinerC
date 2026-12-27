@@ -25,6 +25,7 @@ mod autostart;
 mod hud;
 mod pipe;
 mod preview;
+mod protection;
 mod status;
 mod tray;
 mod updater;
@@ -167,6 +168,24 @@ fn main() {
         }
         return;
     }
+    if args.iter().any(|arg| arg == "--install-protection") {
+        match protection::install() {
+            Ok(()) => return,
+            Err(error) => {
+                updater::log(&format!("install failed: {error}"));
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.iter().any(|arg| arg == "--uninstall-protection") {
+        match protection::uninstall() {
+            Ok(()) => return,
+            Err(error) => {
+                updater::log(&format!("uninstall failed: {error}"));
+                std::process::exit(1);
+            }
+        }
+    }
     for (flag, elevated) in [("--apply-update-elevated", true), ("--apply-update", false)] {
         if let Some(pos) = args.iter().position(|arg| arg == flag) {
             let zip = args.get(pos + 1).map(String::as_str).unwrap_or("");
@@ -252,11 +271,6 @@ fn aggregate_phase(phases: impl Iterator<Item = u8>) -> u8 {
         best = best.max(phase);
     }
     best
-}
-
-/// A single-quoted PowerShell string literal.
-fn ps_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
 }
 
 /// Everything the callbacks share. It lives on the UI thread.
@@ -792,33 +806,30 @@ impl App {
         }
     }
 
-    /// Runs one of the scripts in `scripts\` silently as administrator: the
-    /// user sees one Windows confirmation and nothing else. What the script
-    /// says goes to a file, read when it has ended. Whether it was started.
-    fn run_script(&mut self, name: &str, arguments: &str) -> bool {
-        let script = status::script(name);
-        if !script.is_file() {
-            self.fail(format!("找不到 {}", script.display()));
-            return false;
-        }
-        if name.starts_with("dmft-install") && !status::dll_path().is_file() {
+    /// Runs the native install/uninstall worker as administrator: this
+    /// executable elevates directly with one UAC prompt, without starting any
+    /// PowerShell or script host (so security software cannot block it).
+    fn run_script(&mut self, name: &str, _arguments: &str) -> bool {
+        let flag = if name.starts_with("dmft-install") {
+            "--install-protection"
+        } else {
+            "--uninstall-protection"
+        };
+        if flag == "--install-protection" && !status::dll_path().is_file() {
             self.fail(format!("找不到 {}", status::dll_path().display()));
             return false;
         }
-        let log = std::env::temp_dir().join("DefinerC-script.log");
-        let _ = std::fs::remove_file(&log);
-        let mut parameters = format!(
-            "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"& {} ",
-            ps_quote(&script.display().to_string())
-        );
-        if !arguments.is_empty() {
-            parameters.push_str(arguments);
-            parameters.push(' ');
-        }
-        parameters.push_str(&format!("*> {}\"", ps_quote(&log.display().to_string())));
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                self.fail(format!("无法定位主程序：{error}"));
+                return false;
+            }
+        };
+        let log = std::env::temp_dir().join("DefinerC-update.log");
         let verb = wide("runas");
-        let file = wide("powershell.exe");
-        let units: Vec<u16> = parameters.encode_utf16().chain(Some(0)).collect();
+        let file = wide(&exe.to_string_lossy());
+        let units: Vec<u16> = format!("{flag}").encode_utf16().chain(Some(0)).collect();
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS,
@@ -847,7 +858,7 @@ impl App {
             self.after_script = None;
             return false;
         }
-        log_event(&format!("script start: {name} {arguments}"));
+        log_event(&format!("script start: {name} {flag}"));
         self.busy = true;
         self.set_enabled(false);
         self.show_message(Some("请留意管理员确认窗口。".into()));
@@ -872,9 +883,11 @@ impl App {
                 Ok(())
             } else {
                 let output = read_text(&log);
-                let lines: Vec<&str> =
-                    output.lines().filter(|line| !line.trim().is_empty()).collect();
-                let tail = lines[lines.len().saturating_sub(6)..].join("\n");
+                let lines: Vec<&str> = output
+                    .lines()
+                    .filter(|line| line.contains("[protection]") || line.contains("failed"))
+                    .collect();
+                let tail = lines[lines.len().saturating_sub(4)..].join("\n");
                 Err(format!("{name} 没有完成（退出码 {code}）。{tail}"))
             };
             let _ = done.send(result);

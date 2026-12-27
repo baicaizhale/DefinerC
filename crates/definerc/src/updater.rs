@@ -443,7 +443,7 @@ pub fn wait_and_relaunch(parent_pid: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_with_fallback(src: &Path, dest: &Path) -> Result<(), String> {
+pub(crate) fn copy_with_fallback(src: &Path, dest: &Path) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
@@ -597,7 +597,7 @@ fn dmft_needs_reinstall(dmft_sha256: &str) -> bool {
 
 /// Stops the Camera Frame Server service so it loads the new DMFT DLL on the
 /// next camera session. Errors are non-fatal (the DLL takes effect on reboot).
-fn stop_frame_server() {
+pub(crate) fn stop_frame_server() {
     unsafe {
         if let Ok(manager) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT) {
             if let Ok(service) = OpenServiceW(manager, w!("FrameServer"), SERVICE_STOP) {
