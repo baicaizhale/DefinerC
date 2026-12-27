@@ -11,6 +11,12 @@
     Public base URL where these files will be served. Defaults to the
     canonical DefinerC update host (https://update.definerc.baicaizhale.cn).
 
+.PARAMETER ZipBaseUrl
+    Optional public base URL for the zip itself (e.g. a free Gitee raw or
+    release URL, or a LAN HTTP server). When set, manifest.json points zipUrl
+    there while install.ps1 and manifest.json stay on BaseUrl, so the small
+    files use one host and the 20 MB zip uses a faster one.
+
 .PARAMETER Upload
     Upload with wrangler (needs wrangler login or CLOUDFLARE_API_TOKEN).
 
@@ -28,6 +34,7 @@ param(
     [string]$Project = 'definerc',
     [string]$Bucket = 'definerc-releases',
     [string]$Version = '',
+    [string]$ZipBaseUrl = '',
     [string]$OutDir = '',
     [switch]$SkipBuild,
     [switch]$Upload
@@ -73,6 +80,7 @@ Copy-Item -LiteralPath $zipSource -Destination $zipDest -Force
 $hash = (Get-FileHash -LiteralPath $zipDest -Algorithm SHA256).Hash.ToLowerInvariant()
 $size = (Get-Item -LiteralPath $zipDest).Length
 $relZip = "packages/$zipName"
+$zipUrl = if ($ZipBaseUrl) { ($ZipBaseUrl.TrimEnd('/')) + "/$zipName" } else { $relZip }
 $dmftDll = Join-Path $root 'dist\dmft\definerc_dmft.dll'
 $dmftHash = if (Test-Path -LiteralPath $dmftDll) { (Get-FileHash -LiteralPath $dmftDll -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
 
@@ -80,7 +88,7 @@ $manifest = [ordered]@{
     name        = 'DefinerC'
     version     = $Version
     build       = $buildNumber
-    zipUrl      = $relZip
+    zipUrl      = $zipUrl
     sha256      = $hash
     dmftSha256  = $dmftHash
     size        = $size

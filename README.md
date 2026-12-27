@@ -33,6 +33,14 @@ irm update.definerc.baicaizhale.cn/install.ps1|iex
 
 需要 Windows 10 或 11 的 64 位系统和至少一个摄像头。运行库随包分发，不用另装。
 
+## 国内下载慢
+
+安装包有 20 MB 左右，里面大部分是随包附带的 Windows App SDK 运行库。如果从默认更新源拉得慢，有几个不花钱的办法：
+
+- **离线装**：在一台机器上下载好 `DefinerC-<版本>.zip`，拷到 U 盘，在目标电脑上运行 `& ([scriptblock]::Create((irm update.definerc.baicaizhale.cn/install.ps1))) -ZipPath D://DefinerC-0.1.9.zip`。安装脚本只有几 KB，不占下载时间。
+- **局域网自建源**：把 `manifest.json` 和 `packages\DefinerC-<版本>.zip` 放到一台内网电脑的目录里，跑 `python -m http.server 8000`，其他电脑用 `-BaseUrl http://192.168.1.10:8000` 安装；程序内置更新也可以设用户环境变量 `DEFINERC_UPDATE_URL=http://192.168.1.10:8000/manifest.json` 走内网。
+- **换个免费国内源放 zip**：比如 Gitee 仓库的 Release 附件或 raw 文件。发布时加 `-ZipBaseUrl` 指向那个目录，`manifest.json` 里的 `zipUrl` 就会写成绝对地址，一键安装命令和程序内置更新都不用改。安装脚本和清单仍留在原更新源，只把大文件挪走。
+
 ## 用起来
 
 主界面从上到下是状态卡、摄像头与预览、保护参数、常规开关、操作按钮，底部折叠着详情和最近记录。
