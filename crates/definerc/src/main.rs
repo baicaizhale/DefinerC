@@ -538,6 +538,7 @@ impl App {
         self.hero_canvas.redraw();
 
         let mut lines = Vec::new();
+        lines.push(format!("当前版本：v{}", env!("CARGO_PKG_VERSION")));
         for camera in &snapshot.cameras {
             lines.push(format!(
                 "{}  {}",
@@ -1162,12 +1163,15 @@ fn draw_hero(painter: &mut Painter, state: &HeroState) {
         painter.text(&state.cameras, Point::new(tx, 80.0), 11.5, pal.muted);
     }
 
-    // Status pill in the top right corner.
+    // Status pill in the top right corner, with the current version right below.
     let bw = painter.text_width(&state.badge, 12.0) + 24.0;
     let bx = (w - 18.0 - bw).max(tx + 120.0);
     let pill = rounded_rect_path(bx, 14.0, bw, 26.0, 13.0);
     painter.fill_path(&pill, tone);
     painter.text(&state.badge, Point::new(bx + 12.0, 21.0), 12.0, naui::Color::WHITE);
+    let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let vw = painter.text_width(&ver, 11.0);
+    painter.text(&ver, Point::new(w - 18.0 - vw, 48.0), 11.0, pal.muted);
 }
 
 fn draw_preview(painter: &mut Painter, bitmap: &Rc<RefCell<Option<Bitmap>>>) {
