@@ -63,7 +63,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dev\make-package.ps1
 # 生成发布托管目录（install.ps1 + manifest.json + 版本化 zip + _headers）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dev\make-release.ps1
 
-# 安装 / 卸载 / 查看保护状态（安装与卸载需要管理员权限）
+# 安装 / 卸载 / 查看保护状态（安装与卸载脚本会自动弹 UAC 提权）
 powershell -ExecutionPolicy Bypass -File scripts\dmft-install.ps1 -Force
 powershell -ExecutionPolicy Bypass -File scripts\dmft-uninstall.ps1
 powershell -ExecutionPolicy Bypass -File scripts\dmft-status.ps1
