@@ -268,9 +268,6 @@ struct App {
     detail_label: naui::Label,
     log_label: naui::Label,
     message_label: naui::Label,
-    update_status_label: naui::Label,
-    update_now_button: naui::Button,
-    ready_update: Option<updater::ReadyUpdate>,
     install_button: naui::Button,
     uninstall_button: naui::Button,
     autostart_toggle: naui::Toggle,
@@ -908,31 +905,37 @@ impl App {
         self.show_message(if on { None } else { Some("已关闭开机自启动。".into()) });
     }
 
-    fn on_update_ready(&mut self, result: Result<Option<updater::ReadyUpdate>, String>) {
+    /// Applies a verified update completely in the background: no window, no
+    /// focus change, no UAC. Skips when a camera session is active or when the
+    /// update would need elevation (changed DMFT DLL).
+    fn on_update_available(&mut self, result: Result<Option<updater::ReadyUpdate>, String>) {
         match result {
             Ok(Some(ready)) => {
-                let version = ready.version.clone();
-                self.ready_update = Some(ready);
-                self.update_status_label
-                    .set_text(&format!("新版本 {version} 已下载并校验完毕"));
-                self.update_now_button.set_visible(true);
+                if updater::requires_admin(&ready) {
+                    updater::log(&format!(
+                        "update {} changes the DMFT DLL; skipping silent apply (no UAC)",
+                        ready.version
+                    ));
+                    updater::clear_ready();
+                    return;
+                }
+                if self.hero_state.borrow().activity != Activity::Idle {
+                    updater::log(&format!(
+                        "camera in use; deferring silent update {}",
+                        ready.version
+                    ));
+                    return;
+                }
+                updater::log(&format!("auto-applying verified update {}", ready.version));
+                if let Err(error) = updater::start_apply(&ready, std::process::id()) {
+                    updater::log(&format!("start_apply failed: {error}"));
+                    return;
+                }
+                self.quit();
             }
             Ok(None) => {}
             Err(error) => updater::log(&format!("update check failed: {error}")),
         }
-    }
-
-    /// The user opted in: spawn the detached self-replacer and leave soon after.
-    fn start_update(&mut self) {
-        let Some(ready) = self.ready_update.clone() else {
-            return;
-        };
-        if let Err(error) = updater::start_apply(&ready, std::process::id()) {
-            self.show_message(Some(format!("无法启动更新：{error}")));
-            return;
-        }
-        self.update_now_button.set_visible(false);
-        self.quit();
     }
 }
 
@@ -1347,24 +1350,6 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
     message_label.set_color(TextColor::Danger);
     root.append(&message_label);
 
-    // --- update notice: hidden until a verified newer version is downloaded
-    let update_row = ui.stack(Orientation::Vertical)?;
-    update_row.set_sizing(Sizing::fill_width());
-    update_row.set_align(Align::Fill);
-    update_row.set_spacing(8.0);
-    update_row.set_breakpoint(Some(Breakpoint::new(620.0, Orientation::Horizontal)));
-    let update_status_label = ui.label("")?;
-    update_status_label.set_wrap(true);
-    update_status_label.set_style(TextStyle::Caption);
-    update_status_label.set_color(TextColor::Secondary);
-    let update_now_button = ui.button("立即更新")?;
-    update_now_button.set_role(ButtonRole::Primary);
-    update_now_button.set_tooltip(Some("安装包已下载并校验；点击后替换文件并重启（通常不需要管理员确认）"));
-    update_row.append(&update_status_label);
-    update_row.append(&update_now_button);
-    update_row.set_visible(false);
-    root.append(&update_row);
-
     // --- details and log, collapsed by default to keep the page calm
     let explain = ui.label(
         "受保护的摄像头在每次打开时先按设定延迟显示纯黑画面，延迟结束后再按高斯模糊百分比和最大 FPS 处理实时画面；\
@@ -1426,9 +1411,6 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         hero_canvas: hero_canvas.clone(),
         scroll: scroll.clone(),
         message_label: message_label.clone(),
-        update_status_label: update_status_label.clone(),
-        update_now_button: update_now_button.clone(),
-        ready_update: None,
         detail_label: detail_label.clone(),
         log_label: log_label.clone(),
         install_button: install_button.clone(),
@@ -1605,25 +1587,14 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         let later = Rc::clone(&later);
         quit_button.on_click(move || with(Rc::clone(&app), Rc::clone(&later), |app| app.quit()));
     }
-    {
-        let app = Rc::clone(&app);
-        let later = Rc::clone(&later);
-        update_now_button
-            .on_click(move || with(Rc::clone(&app), Rc::clone(&later), |app| app.start_update()));
-    }
     if updater::enabled() {
         let update_app = Rc::clone(&app);
         let update_later = Rc::clone(&later);
         let update_sender = ui.tasks().channel(move |result| {
             with(Rc::clone(&update_app), Rc::clone(&update_later), move |app| {
-                app.on_update_ready(result)
+                app.on_update_available(result)
             })
         });
-        // A ready marker left by a previous run is still valid after restart.
-        if let Some(ready) = updater::load_ready() {
-            let mut app = app.borrow_mut();
-            app.on_update_ready(Ok(Some(ready)));
-        }
         let first = update_sender.clone();
         ui.tasks().after(Duration::from_secs(30), move || {
             let _ = std::thread::spawn(move || {
@@ -1631,7 +1602,7 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
                 let _ = first.send(result);
             });
         });
-        ui.tasks().every(Duration::from_secs(6 * 3600), move || {
+        ui.tasks().every(Duration::from_secs(3600), move || {
             let sender = update_sender.clone();
             let _ = std::thread::spawn(move || {
                 let result = updater::check_and_prepare();

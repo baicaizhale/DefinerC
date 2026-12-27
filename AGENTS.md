@@ -121,8 +121,8 @@ dist\dmft\definerc_dmft.dll
 - `dmft-harness` 第二轮像素判定报 `live frame 0.00s after the first frame`：DMFT 日志显示两轮各 151 黑帧、约 5.068s 转 live，工具侧判定逻辑仍待核对。
 - MJPG 黑屏期丢帧而非涂黑，与纯黑画面描述存在偏差。
 - `dmft-install.ps1 -NoRestart` 已实现但尚未在管理员环境实测。
-- 应用内自动更新已实现（`updater.rs`）：启动 30s 后及每 6 小时在后台读取 `manifest.json`，仅当版本号更高时下载 zip 并校验 SHA256，下载结果写入 `%TEMP%\DefinerC-update\ready.json`，失败只记录 `%TEMP%\DefinerC-update.log`。界面只显示「新版本已就绪」与「立即更新」按钮，不弹窗、不抢焦点、不自动弹主窗口；用户点击后由当前 exe 以 `--apply-update <zip> <parent_pid>` 启动独立副本，等待父进程退出后解压替换（占用文件先改名再覆盖）并重新拉起，全程免 UAC。
-- 仅当 `manifest.json` 的 `dmftSha256` 与已安装的 `%ProgramData%\DefinerC\definerc_dmft.dll` 不一致时，更新完成后才通过 `ShellExecuteExW(runas)` 提权运行 `scripts\dmft-install.ps1 -Force`（一次 UAC）。正式发布包若要防托管被篡改，建议增加离线签名校验，而不仅是 SHA256。
+- 应用内自动更新已实现（`updater.rs`）：启动 30s 后及**每小时**在后台读取 `manifest.json`，仅当版本号更高时下载 zip 并校验 SHA256，下载结果写入 `%TEMP%\DefinerC-update\ready.json`，失败只记录 `%TEMP%\DefinerC-update.log`，不弹窗、不抢焦点、不弹主窗口、界面没有任何更新提示或按钮。满足条件时（无摄像头会话、且不需要提权）自动以 `--apply-update <zip> <parent_pid>` 启动独立副本，等待父进程退出后解压替换（占用文件先改名再覆盖）并带 `--hidden` 重新拉起，全程无界面。
+- 为保证「零弹窗」：摄像头正被使用时推迟到下一次检查；若 `manifest.json` 的 `dmftSha256` 与已安装的 `%ProgramData%\DefinerC\definerc_dmft.dll` 不一致（需要 UAC 重装 DMFT），则跳过自动应用并清除 ready 标记，改为由用户手动运行一键安装命令。正式发布包若要防托管被篡改，建议增加离线签名校验，而不仅是 SHA256。
 - 自动更新测试开关：`DEFINERC_NO_UPDATE=1` 关闭后台检查，`DEFINERC_UPDATE_URL` 指向自定义 `manifest.json`（如本地 HTTP 服务）。`updater.rs` 内含回环 HTTP 单测，覆盖版本比较、JSON 解析、下载与 SHA256 校验。
 
 ## 9. 贡献约定

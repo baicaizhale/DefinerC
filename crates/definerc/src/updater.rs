@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
@@ -298,6 +298,14 @@ pub fn check_and_prepare() -> Result<Option<ReadyUpdate>, String> {
     let rel = json_string(&manifest, "zipUrl").ok_or("manifest has no zipUrl")?;
     let sha256 = json_string(&manifest, "sha256").ok_or("manifest has no sha256")?;
     let dmft_sha256 = json_string(&manifest, "dmftSha256").unwrap_or_default();
+    if !sha256.is_empty() {
+        if let Some(ready) = existing_ready(&version) {
+            if ready.sha256.eq_ignore_ascii_case(&sha256) {
+                log(&format!("reusing verified update {version}"));
+                return Ok(Some(ready));
+            }
+        }
+    }
     let zip_url = resolve_zip_url(&manifest_url, &rel);
     let dir = update_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("create update dir: {e}"))?;
@@ -326,6 +334,23 @@ pub fn check_and_prepare() -> Result<Option<ReadyUpdate>, String> {
     save_ready(&ready, &dir.join("ready.json"))?;
     log(&format!("ready: version {version}, sha256 {actual}"));
     Ok(Some(ready))
+}
+
+/// True when applying this update would require a UAC prompt (changed DMFT DLL).
+/// Silent background updates never trigger elevation.
+pub fn requires_admin(ready: &ReadyUpdate) -> bool {
+    dmft_needs_reinstall(&ready.dmft_sha256)
+}
+
+/// If a previous check already downloaded and verified this exact version,
+/// reuse it without downloading the zip again.
+pub fn existing_ready(version: &str) -> Option<ReadyUpdate> {
+    let ready = load_ready()?;
+    if ready.version != version || !ready.zip_path.is_file() {
+        return None;
+    }
+    let actual = sha256_file(&ready.zip_path).ok()?;
+    actual.eq_ignore_ascii_case(&ready.sha256).then_some(ready)
 }
 
 /// Launches a detached copy of this executable to replace the running files.
@@ -496,39 +521,6 @@ fn dmft_needs_reinstall(dmft_sha256: &str) -> bool {
         .unwrap_or(true)
 }
 
-fn elevate_dmft_install(install_dir: &Path) {
-    let script = install_dir.join("scripts").join("dmft-install.ps1");
-    if !script.is_file() {
-        log("dmft-install.ps1 missing; skipping elevated reinstall");
-        return;
-    }
-    let arg = format!(
-        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" -Force",
-        script.display()
-    );
-    let mut params: Vec<u16> = arg.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-        let mut sei = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOCLOSEPROCESS,
-            lpVerb: w!("runas"),
-            lpFile: w!("powershell.exe"),
-            lpParameters: windows::core::PCWSTR(params.as_mut_ptr()),
-            nShow: 0,
-            ..Default::default()
-        };
-        if ShellExecuteExW(&mut sei).is_ok() {
-            log("requested elevated dmft-install.ps1 -Force");
-            if sei.hProcess != HANDLE::default() && !sei.hProcess.is_invalid() {
-                let _ = CloseHandle(sei.hProcess);
-            }
-        } else {
-            log("failed to request elevated dmft-install.ps1");
-        }
-    }
-}
-
 /// Runs inside `--apply-update`: wait for the parent to exit, unpack the
 /// verified zip over the current install directory, and relaunch the app.
 pub fn apply_update(zip: &Path, parent_pid: u32) -> Result<(), String> {
@@ -611,11 +603,11 @@ pub fn apply_update(zip: &Path, parent_pid: u32) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("relaunch: {e}"))?;
 
-    // A changed DMFT DLL needs elevation to replace and restart Frame Server.
+    // Silent mode never requests elevation: a changed DMFT DLL is skipped by
+    // requires_admin() before apply_update is ever started.
     if let Some(info) = &ready {
         if dmft_needs_reinstall(&info.dmft_sha256) {
-            log("DMFT hash differs; requesting elevated dmft-install.ps1");
-            elevate_dmft_install(install_dir);
+            log("DMFT hash differs; skipping elevation in silent mode");
         }
     }
     log("apply_update done");
