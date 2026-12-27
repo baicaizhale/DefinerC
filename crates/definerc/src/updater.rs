@@ -12,7 +12,15 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
+
+/// Parts published by make-release.ps1. Small parts let several connections
+/// fetch one package in parallel and keep completed parts on failure.
+const PART_SIZE: usize = 3 * 1024 * 1024;
+const PART_RETRIES: usize = 3;
+const MAX_CONCURRENT_PARTS: usize = 6;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
@@ -175,6 +183,97 @@ fn http_get(url: &str, sink: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
+fn http_get_retry(url: &str, sink: &mut dyn Write, attempts: usize) -> Result<(), String> {
+    let mut last = String::new();
+    for _ in 0..attempts {
+        match http_get(url, sink) {
+            Ok(()) => return Ok(()),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+fn part_cached(path: &Path, index: usize, count: usize, part_size: usize) -> bool {
+    let Ok(len) = fs::metadata(path).map(|m| m.len() as usize) else {
+        return false;
+    };
+    if index + 1 == count {
+        len > 0 && len <= part_size
+    } else {
+        len == part_size
+    }
+}
+
+/// Fetches `count` parts named `00.bin`, `01.bin`, ... from `base_url` with up
+/// to six connections, retrying individual parts and keeping successful ones
+/// on disk so a later hourly check only downloads what is missing.
+fn download_parts(
+    base_url: &str,
+    parts_dir: &Path,
+    zip_path: &Path,
+    count: usize,
+    part_size: usize,
+) -> Result<(), String> {
+    if count == 0 {
+        return Err("partCount is zero".into());
+    }
+    fs::create_dir_all(parts_dir).map_err(|e| format!("create parts dir: {e}"))?;
+    let next = AtomicUsize::new(0);
+    let failures = Mutex::new(Vec::<(usize, String)>::new());
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for _ in 0..MAX_CONCURRENT_PARTS.min(count) {
+            workers.push(scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= count {
+                    break;
+                }
+                let path = parts_dir.join(format!("{index:02}.bin"));
+                if part_cached(&path, index, count, part_size) {
+                    continue;
+                }
+                let url = format!("{base_url}/{index:02}.bin");
+                let mut buf = Vec::new();
+                let result = match http_get_retry(&url, &mut buf, PART_RETRIES) {
+                    Ok(()) => {
+                        let valid = if index + 1 == count {
+                            !buf.is_empty() && buf.len() <= part_size
+                        } else {
+                            buf.len() == part_size
+                        };
+                        if valid {
+                            fs::write(&path, &buf).map_err(|e| e.to_string())
+                        } else {
+                            Err(format!("unexpected part size {}", buf.len()))
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    failures.lock().unwrap().push((index, error));
+                }
+            }));
+        }
+        for worker in workers {
+            let _ = worker.join();
+        }
+    });
+    let errors = failures.into_inner().unwrap();
+    if let Some((index, error)) = errors.first() {
+        return Err(format!("part {index:02} failed: {error}"));
+    }
+    let mut out = File::create(zip_path).map_err(|e| format!("create zip: {e}"))?;
+    for index in 0..count {
+        let data = fs::read(parts_dir.join(format!("{index:02}.bin")))
+            .map_err(|e| format!("read part {index:02}: {e}"))?;
+        out.write_all(&data)
+            .map_err(|e| format!("assemble part {index:02}: {e}"))?;
+    }
+    out.flush().map_err(|e| format!("flush zip: {e}"))?;
+    Ok(())
+}
+
 /// Extracts the string value of a top-level JSON key. Manifest files are flat
 /// and produced by our own release script, so this avoids extra dependencies.
 fn json_string(json: &str, key: &str) -> Option<String> {
@@ -253,6 +352,16 @@ fn resolve_zip_url(base: &str, rel: &str) -> String {
     format!("{dir}/{}", rel.trim_start_matches('/'))
 }
 
+fn download_single(url: &str, zip_path: &Path) -> Result<(), String> {
+    log(&format!("downloading {url}"));
+    let mut file = File::create(zip_path).map_err(|e| format!("create zip: {e}"))?;
+    if let Err(error) = http_get(url, &mut file) {
+        return Err(error);
+    }
+    file.flush().map_err(|e| format!("flush zip: {e}"))?;
+    Ok(())
+}
+
 fn save_ready(ready: &ReadyUpdate, path: &Path) -> Result<(), String> {
     let text = format!(
         "{{\n  \"version\": \"{}\",\n  \"zip_path\": \"{}\",\n  \"sha256\": \"{}\",\n  \"dmft_sha256\": \"{}\"\n}}\n",
@@ -316,21 +425,35 @@ pub fn check_and_prepare() -> Result<Option<ReadyUpdate>, String> {
     let dir = update_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("create update dir: {e}"))?;
     let zip_path = dir.join(format!("DefinerC-{version}.zip"));
+    let parts_dir = dir.join(format!("parts-{version}"));
 
-    log(&format!("downloading {zip_url}"));
-    {
-        let mut file = File::create(&zip_path).map_err(|e| format!("create zip: {e}"))?;
-        if let Err(error) = http_get(&zip_url, &mut file) {
-            let _ = fs::remove_file(&zip_path);
-            return Err(error);
+    let part_dir = json_string(&manifest, "partDir");
+    let part_count = json_string(&manifest, "partCount")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let download = if let (Some(dir_rel), count) = (part_dir, part_count) {
+        if count > 0 {
+            let base = resolve_zip_url(&manifest_url, dir_rel.trim_end_matches('/'));
+            log(&format!("downloading {count} parts in parallel from {base}"));
+            download_parts(&base, &parts_dir, &zip_path, count, PART_SIZE)
+        } else {
+            download_single(&zip_url, &zip_path)
         }
-        file.flush().map_err(|e| format!("flush zip: {e}"))?;
+    } else {
+        download_single(&zip_url, &zip_path)
+    };
+    if let Err(error) = download {
+        let _ = fs::remove_file(&zip_path);
+        log(&format!("download failed: {error}"));
+        return Err(error);
     }
     let actual = sha256_file(&zip_path)?;
     if !actual.eq_ignore_ascii_case(&sha256) {
         let _ = fs::remove_file(&zip_path);
+        let _ = fs::remove_dir_all(&parts_dir);
         return Err(format!("SHA256 mismatch: expected {sha256}, got {actual}"));
     }
+    let _ = fs::remove_dir_all(&parts_dir);
     let ready = ReadyUpdate {
         version: version.clone(),
         zip_path,
@@ -582,6 +705,75 @@ mod tests {
         assert_eq!(sha256_file(&ready.zip_path).unwrap(), zip_hash);
         let _ = fs::remove_file(&ready.zip_path);
         clear_ready();
+    }
+
+    /// Serves five parts over loopback, assembles them, then proves a second
+    /// run can reuse the cached parts with no server at all.
+    #[test]
+    fn parallel_parts_download_and_resume() {
+        let part_size = 64;
+        let parts: Vec<Vec<u8>> = (0..5)
+            .map(|i| {
+                let len = if i == 4 { 17 } else { part_size };
+                (0..len).map(|b| (i * 31 + b) as u8).collect()
+            })
+            .collect();
+        let mut expected = Vec::new();
+        for part in &parts {
+            expected.extend_from_slice(part);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_server = std::sync::Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_server.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0
+                        || header == "\r\n"
+                        || header == "\n"
+                    {
+                        break;
+                    }
+                }
+                let index: usize = line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|p| p.rsplit('/').next())
+                    .and_then(|name| name.trim_end_matches(".bin").parse().ok())
+                    .unwrap_or(0);
+                let body = parts.get(index).cloned().unwrap_or_default();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let mut stream = stream;
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("DefinerC-part-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let parts_dir = dir.join("parts");
+        let zip_path = dir.join("assembled.bin");
+        download_parts(&format!("http://{addr}"), &parts_dir, &zip_path, 5, part_size)
+            .unwrap();
+        assert_eq!(fs::read(&zip_path).unwrap(), expected);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
+        fs::remove_file(&zip_path).unwrap();
+        download_parts("http://127.0.0.1:1", &parts_dir, &zip_path, 5, part_size).unwrap();
+        assert_eq!(fs::read(&zip_path).unwrap(), expected);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

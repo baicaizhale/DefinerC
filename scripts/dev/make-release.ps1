@@ -84,6 +84,31 @@ $zipUrl = if ($ZipBaseUrl) { ($ZipBaseUrl.TrimEnd('/')) + "/$zipName" } else { $
 $dmftDll = Join-Path $root 'dist\dmft\definerc_dmft.dll'
 $dmftHash = if (Test-Path -LiteralPath $dmftDll) { (Get-FileHash -LiteralPath $dmftDll -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
 
+# Split the zip into fixed-size parts so downloaders can fetch several parts in
+# parallel. Cloudflare free sites have a 25 MiB per-file limit, and small parts
+# mean a dropped connection only costs one part instead of the whole package.
+$partSize = 3 * 1024 * 1024
+$partCount = [int][Math]::Ceiling($size / [double]$partSize)
+$partDirRel = "packages/$Version/parts"
+$partDir = Join-Path $OutDir ($partDirRel -replace '/', '\')
+New-Item -ItemType Directory -Path $partDir -Force | Out-Null
+$in = [IO.File]::OpenRead($zipDest)
+try {
+    $buffer = New-Object byte[] $partSize
+    for ($i = 0; $i -lt $partCount; $i++) {
+        $want = [int][Math]::Min([int64]$partSize, $size - [int64]$i * $partSize)
+        $read = 0
+        while ($read -lt $want) {
+            $n = $in.Read($buffer, $read, $want - $read)
+            if ($n -le 0) { throw "Unexpected end of package while writing part $i" }
+            $read += $n
+        }
+        $partPath = Join-Path $partDir ('{0:D2}.bin' -f $i)
+        $out = [IO.File]::Create($partPath)
+        try { $out.Write($buffer, 0, $want) } finally { $out.Dispose() }
+    }
+} finally { $in.Dispose() }
+
 $manifest = [ordered]@{
     name        = 'DefinerC'
     version     = $Version
@@ -92,6 +117,8 @@ $manifest = [ordered]@{
     sha256      = $hash
     dmftSha256  = $dmftHash
     size        = $size
+    partDir     = $partDirRel
+    partCount   = [string]$partCount
     baseUrl     = $BaseUrl
 }
 $utf8 = New-Object Text.UTF8Encoding($false)
@@ -118,6 +145,10 @@ $headers = @"
 
 /packages/*
   Cache-Control: public, max-age=31536000, immutable
+
+/packages/*/parts/*
+  Cache-Control: public, max-age=31536000, immutable
+  Content-Type: application/octet-stream
 "@
 [IO.File]::WriteAllText((Join-Path $OutDir '_headers'), $headers, $utf8)
 
@@ -171,4 +202,8 @@ if ($Target -eq 'pages') {
     if ($LASTEXITCODE -ne 0) { throw 'wrangler r2 object put failed (install.ps1)' }
     & wrangler r2 object put "$Bucket/$relZip" --file $zipDest --content-type 'application/zip' --cache-control 'public, max-age=31536000, immutable' --remote
     if ($LASTEXITCODE -ne 0) { throw 'wrangler r2 object put failed (zip)' }
+    foreach ($part in @(Get-ChildItem -LiteralPath $partDir -File | Sort-Object Name)) {
+        & wrangler r2 object put "$Bucket/$partDirRel/$($part.Name)" --file $part.FullName --content-type 'application/octet-stream' --cache-control 'public, max-age=31536000, immutable' --remote
+        if ($LASTEXITCODE -ne 0) { throw "wrangler r2 object put failed ($($part.Name))" }
+    }
 }

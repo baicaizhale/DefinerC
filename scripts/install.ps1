@@ -38,6 +38,70 @@ function Test-Admin {
     (New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+$script:PartSize = 3 * 1024 * 1024
+
+# Download a single zip, or several fixed-size parts in parallel when the
+# manifest describes them. Parts are much smaller than the whole package, so a
+# dropped cross-border connection only loses one part and several connections
+# can make better use of a throttled link.
+function Download-Package([string]$zipUrl, [string]$zipFile, [string]$partDir, [int]$partCount, [int64]$expectedSize) {
+    if ($partCount -gt 0 -and $partDir -and $expectedSize -gt 0) {
+        $partsBase = "$BaseUrl/$($partDir.TrimStart('/'))"
+        Say "Downloading $partCount parts in parallel from $partsBase" 'Cyan'
+        Add-Type -AssemblyName System.Net.Http
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        $handler.MaxConnectionsPerServer = 6
+        $http = New-Object System.Net.Http.HttpClient($handler)
+        $http.Timeout = [TimeSpan]::FromSeconds(240)
+        $http.DefaultRequestHeaders.Add('Cache-Control', 'no-cache')
+        try {
+            $pending = @(0..($partCount - 1))
+            $parts = @{}
+            for ($round = 1; $round -le 3 -and $pending.Count -gt 0; $round++) {
+                $tasks = @{}
+                foreach ($i in $pending) {
+                    $tasks[$i] = $http.GetByteArrayAsync(("{0}/{1:D2}.bin" -f $partsBase, $i))
+                }
+                $failed = @()
+                foreach ($i in $pending) {
+                    try {
+                        $bytes = $tasks[$i].GetAwaiter().GetResult()
+                        $want = [int][Math]::Min([int64]$script:PartSize, $expectedSize - [int64]$i * $script:PartSize)
+                        if ($bytes.Length -ne $want) { throw "size $($bytes.Length), expected $want" }
+                        $parts[$i] = $bytes
+                    } catch {
+                        $failed += $i
+                        if ($round -eq 3) { Fail "Part $i failed: $($_.Exception.Message)" }
+                    }
+                }
+                $pending = @($failed)
+                if ($pending.Count -gt 0) {
+                    Say "  retrying $($pending.Count) part(s)..." 'Yellow'
+                    Start-Sleep -Milliseconds 500
+                }
+            }
+            $fs = [IO.File]::Create($zipFile)
+            try {
+                for ($i = 0; $i -lt $partCount; $i++) {
+                    $bytes = $parts[$i]
+                    $fs.Write($bytes, 0, $bytes.Length)
+                }
+            } finally { $fs.Dispose() }
+            $parts.Clear()
+        } finally {
+            $http.Dispose()
+            $handler.Dispose()
+        }
+    } else {
+        Say "Downloading $zipUrl"
+        try {
+            Invoke-WebRequest -Uri $zipUrl -OutFile $zipFile -UseBasicParsing -TimeoutSec 600 -Headers @{ 'Cache-Control' = 'no-cache' }
+        } catch {
+            Fail "Download failed: $($_.Exception.Message)"
+        }
+    }
+}
+
 # Copy one file, tolerating a file that another process still has open (rename
 # it aside first, then write the new file in place).
 function Copy-OneFile([string]$src, [string]$dest) {
@@ -103,12 +167,10 @@ if (-not $zipFile) {
         $sha = [string]$manifest.sha256
         $zipFile = Join-Path $work 'download.zip'
         New-Item -ItemType Directory -Path $work -Force | Out-Null
-        Say "Downloading $zipUrl"
-        try {
-            Invoke-WebRequest -Uri $zipUrl -OutFile $zipFile -UseBasicParsing -TimeoutSec 600 -Headers @{ 'Cache-Control' = 'no-cache' }
-        } catch {
-            Fail "Download failed: $($_.Exception.Message)"
-        }
+        $partDir = if ($manifest.PSObject.Properties['partDir']) { [string]$manifest.partDir } else { '' }
+        $partCount = if ($manifest.PSObject.Properties['partCount']) { [int]$manifest.partCount } else { 0 }
+        $expectedSize = if ($manifest.PSObject.Properties['size']) { [int64]$manifest.size } else { 0 }
+        Download-Package $zipUrl $zipFile $partDir $partCount $expectedSize
     } else {
         $zipUrl = "$BaseUrl/packages/<version>.zip"
         Say "(DryRun) Would download $zipUrl and check sha256"

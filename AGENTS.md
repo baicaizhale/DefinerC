@@ -84,7 +84,7 @@ dist\dmft\definerc_dmft.dll
 ## 5. 安装与发布体系
 
 - `scripts/install.ps1`：默认把程序安装到 `C:\DefinerC`（`-InstallDir` 可改），支持本地 zip（`-ZipPath`）或远程 `manifest.json` + 版本化 zip；下载后校验 SHA256，提权运行 `scripts\dmft-install.ps1 -Force` 安装保护，再启动托盘程序。重复运行即更新。支持 `-DryRun`、`-NoInstallProtection`、`-NoRestartFrameServer`、`-NoLaunch`。
-- `scripts/dev/make-release.ps1`：构建并生成 `dist\release\`，包含烘焙了 `-BaseUrl` 的 `install.ps1`、`manifest.json`（版本、build 号、zipUrl、sha256、dmftSha256、size）、`packages\DefinerC-<version>.zip` 与 `_headers`（manifest 为 `application/json; charset=utf-8`、install 为 `text/plain; charset=utf-8`，两者 `no-store`；packages 用 `immutable`）。`-Upload` 支持 Pages、Workers 静态资源与 R2；Pages 首次部署会自动通过 REST API 创建项目。
+- `scripts/dev/make-release.ps1`：构建并生成 `dist\release\`，包含烘焙了 `-BaseUrl` 的 `install.ps1`、`manifest.json`（版本、build 号、zipUrl、sha256、dmftSha256、size、partDir、partCount）、`packages\DefinerC-<version>.zip`、`packages\<version>\parts\00.bin...`（每片 3 MiB）与 `_headers`（manifest 为 `application/json; charset=utf-8`、install 为 `text/plain; charset=utf-8`，两者 `no-store`；packages 和分片用 `immutable`）。完整 zip 保留给旧客户端与 `-ZipPath`；分片供 0.1.10 起的安装脚本和内置更新并发下载（最多 6 条连接，单片重试，合并后校验整包 SHA256）。`-ZipBaseUrl` 可把完整 zip 指向别处；`-Upload` 支持 Pages、Workers 静态资源与 R2；Pages 首次部署会自动通过 REST API 创建项目。
 - 默认更新源为 `https://update.definerc.baicaizhale.cn`，可用 `-BaseUrl` 覆盖；也可以在 Cloudflare Pages 上自建部署后用新域名重新生成发布目录。
 - 托管要点：通过 Pages REST API 添加自定义域名**不会**自动创建 DNS 记录，需要另行添加指向 `<project>.pages.dev` 的 CNAME；证书签发前域名处于 `pending`、HTTPS 握手失败属正常现象。
 - 认证：长期自动化部署使用带最小权限的 Cloudflare API Token（可设 `No expiration`），通过 `CLOUDFLARE_API_TOKEN` 和 `CLOUDFLARE_ACCOUNT_ID` 环境变量提供给 wrangler；浏览器 OAuth 登录会过期，不适合无人值守发布。凭据只放环境变量，切勿写入仓库。
@@ -111,6 +111,7 @@ dist\dmft\definerc_dmft.dll
 - **托盘悬停文字**：自 0.1.8 起固定为 `DefinerC`，不随摄像头状态变化（`Tray::set_tooltip` 已删除），否则公共电脑上会被一眼看出。
 - **DMFT DLL 同步**：改动 DMFT 后要同步 `target/release/definerc_dmft.dll`、`dist/dmft/`、`dist/DefinerC-win-x64/dist/dmft/` 与已安装的 `%ProgramData%\DefinerC\`；对比 sha256 并核对 `dmft.log` 时间戳确认加载的是新版本。
 - **`irm | iex` 一行安装**：PowerShell 5.1 在无 charset 时会按系统 ANSI 解码，部分宿主用 `iex` 解析 `<# ... #>` 多行注释会报「多行注释中缺少终止符 `#>`」。发布端 `_headers` 显式声明 UTF-8 Content-Type、脚本头使用 `#` 单行注释；如仍受宿主差异影响，可用 `& ([scriptblock]::Create((irm <url>/install.ps1)))` 或先下载到文件再 `-File` 执行。更新器使用 WinHTTP，对 `127.0.0.1` / `localhost` 用 `WINHTTP_ACCESS_TYPE_NO_PROXY`，避免系统代理拦截回环测试。
+- **大陆下载慢与分片**：Cloudflare 免费套餐在大陆无节点，且本项目的 Pages 静态资源对 `Range` 请求返回 200 而非 206，不能靠断点续传。0.1.10 起发布端把 zip 切成 3 MiB 的独立 `.bin` 文件，`manifest.json` 用字符串字段 `partDir`、`partCount` 描述；`install.ps1` 用 `HttpClient` 最多 6 条连接并发拉取，`updater.rs` 用 6 个线程并保留已下好的分片。两者都按整包 SHA256 校验，缺字段时回退单文件下载。
 - **命名约定**：`DefinerC`（产品名）、`definerc`（crate/路径）、`DEFINERC`（环境变量前缀）。CLSID GUID `{20195221-D3E8-4105-9AAB-877ABFEF000E}` 与 DMFT ping 魔数前缀 `0x5045_0000` 保持不变（用于安装前校验 DLL 身份）。
 - **`config.rs` 单测**：使用纯函数 `parse(&str)`，不要直接读 `%ProgramData%`（会被本机设置污染）。
 
