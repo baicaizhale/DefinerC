@@ -12,14 +12,15 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use naui::{AsWidget, Canvas, Color, Painter, Point, Sizing, Ui};
+use naui::{AsWidget, Canvas, Color, Painter, Point, Rect, Sizing, Ui};
 use naui_winui3::Microsoft::UI::Windowing::{AppWindow, OverlappedPresenter};
 use naui_winui3::{IWindowNative, Microsoft::UI::Xaml::Window as XamlWindow};
 use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateEllipticRgn, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, SetWindowRgn, HRGN,
+    CombineRgn, CreateEllipticRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
+    MonitorFromWindow, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, RGN_OR, HRGN,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -41,14 +42,34 @@ const RED: Color = Color::rgb(0xe5, 0x39, 0x35);
 /// The light red of the dot.
 const LIGHT_RED: Color = Color::rgb(0xf2, 0x8b, 0x82);
 const WHITE: Color = Color::rgb(0xff, 0xff, 0xff);
+/// The grey of the disguised pixel: visible on a white board and on a dark
+/// desktop alike, and unremarkable in both.
+const GREY: Color = Color::rgb(0x80, 0x80, 0x80);
+/// Where the disguised pixel sits inside the window, and how big it is.
+const PIXEL_X: f64 = 33.0;
+const PIXEL_Y: f64 = 33.0;
+const PIXEL_SIZE: f64 = 2.0;
+/// Where on the screen the window goes when only the pixel is shown: somewhere
+/// in the middle of the panel, where a stuck pixel would plausibly be.
+const PIXEL_SCREEN_X: f64 = 0.63;
+const PIXEL_SCREEN_Y: f64 = 0.41;
 
-/// What the indicator shows.
+/// What the indicator shows. The parts are independent: any of them can be on
+/// while the others are off.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Look {
+pub struct Look {
     /// A camera was just opened: its picture is still black.
-    Warning,
+    pub warning: bool,
     /// A camera is in use and its picture is flowing.
-    Dot,
+    pub dot: bool,
+    /// A few pixels that pass for a defect of the panel.
+    pub pixel: bool,
+}
+
+impl Look {
+    pub fn is_empty(&self) -> bool {
+        !self.warning && !self.dot && !self.pixel
+    }
 }
 
 pub struct Hud {
@@ -65,32 +86,36 @@ pub struct Hud {
 }
 
 fn draw(painter: &mut Painter, look: Option<Look>) {
-    match look {
-        Some(Look::Warning) => {
-            let center = Point::new(SIZE / 2.0, SIZE / 2.0);
-            painter.fill_circle(center, SIZE * 0.40, RED);
-            // A thin light ring keeps the badge apart from dark backgrounds.
-            painter.stroke_circle(center, SIZE * 0.40 - 0.75, WHITE, 1.5);
-            // The exclamation mark, drawn as shapes so that it is bold.
-            let top = center.y - SIZE * 0.23;
-            let bottom = center.y + SIZE * 0.10;
-            let bar = [
-                Point::new(center.x - SIZE * 0.060, top),
-                Point::new(center.x + SIZE * 0.060, top),
-                Point::new(center.x + SIZE * 0.030, bottom),
-                Point::new(center.x - SIZE * 0.030, bottom),
-            ];
-            painter.fill_polygon(&bar, WHITE);
-            painter.fill_circle(
-                Point::new(center.x, center.y + SIZE * 0.21),
-                SIZE * 0.058,
-                WHITE,
-            );
-        }
-        Some(Look::Dot) => {
-            painter.fill_circle(Point::new(14.0, 14.0), 6.0, LIGHT_RED);
-        }
-        None => {}
+    let Some(look) = look else { return };
+    if look.warning {
+        let center = Point::new(SIZE / 2.0, SIZE / 2.0);
+        painter.fill_circle(center, SIZE * 0.40, RED);
+        // A thin light ring keeps the badge apart from dark backgrounds.
+        painter.stroke_circle(center, SIZE * 0.40 - 0.75, WHITE, 1.5);
+        // The exclamation mark, drawn as shapes so that it is bold.
+        let top = center.y - SIZE * 0.23;
+        let bottom = center.y + SIZE * 0.10;
+        let bar = [
+            Point::new(center.x - SIZE * 0.060, top),
+            Point::new(center.x + SIZE * 0.060, top),
+            Point::new(center.x + SIZE * 0.030, bottom),
+            Point::new(center.x - SIZE * 0.030, bottom),
+        ];
+        painter.fill_polygon(&bar, WHITE);
+        painter.fill_circle(
+            Point::new(center.x, center.y + SIZE * 0.21),
+            SIZE * 0.058,
+            WHITE,
+        );
+    }
+    if look.dot {
+        painter.fill_circle(Point::new(14.0, 14.0), 6.0, LIGHT_RED);
+    }
+    if look.pixel {
+        painter.fill_rect(
+            Rect::new(PIXEL_X, PIXEL_Y, PIXEL_SIZE, PIXEL_SIZE),
+            GREY,
+        );
     }
 }
 
@@ -168,9 +193,11 @@ impl Hud {
     }
 
     /// Where the window goes: the top-left of the screen the user is working on
-    /// (the one with the foreground window), the primary screen otherwise.
+    /// (the one with the foreground window), the primary screen otherwise. With
+    /// only the disguised pixel on, it goes to the middle of that screen
+    /// instead, where a stuck pixel would plausibly be.
     /// Returns (x, y, size) in physical pixels.
-    fn place(&self) -> (i32, i32, i32) {
+    fn place(&self, look: Look) -> (i32, i32, i32) {
         // SAFETY: queries and one move of this window, on its own thread.
         unsafe {
             let foreground = GetForegroundWindow();
@@ -202,12 +229,22 @@ impl Hud {
             let scale = GetDpiForWindow(self.hwnd).max(96) as f64 / 96.0;
             let size = (SIZE * scale).round() as i32;
             let margin = (MARGIN * scale).round() as i32;
-            (info.rcMonitor.left + margin, info.rcMonitor.top + margin, size)
+            if look.warning || look.dot {
+                return (info.rcMonitor.left + margin, info.rcMonitor.top + margin, size);
+            }
+            let width = (info.rcMonitor.right - info.rcMonitor.left) as f64;
+            let height = (info.rcMonitor.bottom - info.rcMonitor.top) as f64;
+            let x = info.rcMonitor.left + (width * PIXEL_SCREEN_X).round() as i32
+                - (PIXEL_X * scale).round() as i32;
+            let y = info.rcMonitor.top + (height * PIXEL_SCREEN_Y).round() as i32
+                - (PIXEL_Y * scale).round() as i32;
+            (x, y, size)
         }
     }
 
     /// Shows `look`, or hides the indicator with `None`.
     pub fn show(&mut self, look: Option<Look>) -> naui::Result<()> {
+        let look = look.filter(|look| !look.is_empty());
         let Some(look) = look else {
             self.hide();
             return Ok(());
@@ -217,8 +254,8 @@ impl Hud {
         if changed {
             self.canvas.redraw();
         }
-        if !self.shown {
-            let (x, y, size) = self.place();
+        if !self.shown || changed {
+            let (x, y, size) = self.place(look);
             if !self.activated {
                 // XAML starts rendering at the first Activate; the window cannot
                 // take the focus (WS_EX_NOACTIVATE).
@@ -300,13 +337,34 @@ fn circle(center: (f64, f64), radius: f64, scale: f64) -> HRGN {
     unsafe { CreateEllipticRgn(cx - r, cy - r, cx + r, cy + r) }
 }
 
-/// The part of the window that is the picture itself.
+/// The part of the window that is the picture itself: the union of whatever is
+/// switched on.
 fn region_for(look: Look, scale: f64) -> HRGN {
     // One physical pixel inside the drawn edge: the anti-aliased fringe would
     // otherwise blend with the window's own background.
     let fringe = 1.0 / scale;
-    match look {
-        Look::Warning => circle((SIZE / 2.0, SIZE / 2.0), SIZE * 0.40 - fringe, scale),
-        Look::Dot => circle((14.0, 14.0), 6.0 - fringe, scale),
+    // SAFETY: regions created here are either handed to SetWindowRgn (which
+    // takes ownership) or deleted again below.
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        let add = |part: HRGN| {
+            if !part.is_invalid() {
+                let _ = CombineRgn(Some(region), Some(region), Some(part), RGN_OR);
+                let _ = DeleteObject(part.into());
+            }
+        };
+        if look.warning {
+            add(circle((SIZE / 2.0, SIZE / 2.0), SIZE * 0.40 - fringe, scale));
+        }
+        if look.dot {
+            add(circle((14.0, 14.0), 6.0 - fringe, scale));
+        }
+        if look.pixel {
+            let left = (PIXEL_X * scale).floor() as i32;
+            let top = (PIXEL_Y * scale).floor() as i32;
+            let side = (PIXEL_SIZE * scale).round().max(2.0) as i32;
+            add(CreateRectRgn(left, top, left + side, top + side));
+        }
+        region
     }
 }

@@ -18,8 +18,8 @@ use windows::Win32::System::Registry::{
     KEY_READ, REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -441,15 +441,21 @@ impl Tray {
         Ok(Tray { _private: () })
     }
 
-    /// Changes the text shown when the pointer rests on the icon.
-    pub fn set_tooltip(&self, tooltip: &str) {
+    /// Shows a notification next to the icon. Windows draws it in the corner
+    /// and never gives it the focus, so nothing the user is doing is disturbed.
+    pub fn balloon(&self, title: &str, text: &str) {
         let nid = STATE
             .try_with(|slot| {
                 let Ok(mut slot) = slot.try_borrow_mut() else { return None };
                 let state = slot.as_mut()?;
-                let units: Vec<u16> = tooltip.encode_utf16().take(127).collect();
-                state.nid.szTip = [0; 128];
-                state.nid.szTip[..units.len()].copy_from_slice(&units);
+                let title: Vec<u16> = title.encode_utf16().take(63).collect();
+                let text: Vec<u16> = text.encode_utf16().take(255).collect();
+                state.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO;
+                state.nid.szInfoTitle = [0; 64];
+                state.nid.szInfoTitle[..title.len()].copy_from_slice(&title);
+                state.nid.szInfo = [0; 256];
+                state.nid.szInfo[..text.len()].copy_from_slice(&text);
+                state.nid.dwInfoFlags = NIIF_NONE;
                 Some(state.nid)
             })
             .ok()

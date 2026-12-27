@@ -21,6 +21,7 @@
 //! Command line: `--hidden` starts without showing the window (the autostart
 //! entry does), `--demo` keeps cycling the indicator for a look at it.
 
+mod alerts;
 mod autostart;
 mod hud;
 mod pipe;
@@ -300,6 +301,17 @@ struct App {
     uninstall_button: naui::Button,
     autostart_toggle: naui::Toggle,
     pause_toggle: naui::Toggle,
+    /// The channels that tell the user a camera was opened.
+    alerts: alerts::Alerts,
+    warning_check: naui::Checkbox,
+    pixel_check: naui::Checkbox,
+    sound_check: naui::Checkbox,
+    toast_check: naui::Checkbox,
+    sound_combo: naui::ComboBox,
+    sound_file_input: naui::TextInput,
+    /// When a sound was last played, so that a camera opening and closing in a
+    /// loop does not turn into a machine gun.
+    last_sound: Option<Instant>,
 
     delay_slider: naui::Slider,
     blur_slider: naui::Slider,
@@ -361,15 +373,17 @@ impl App {
 
     /// Brings the indicator and the texts in line with the current phase.
     fn refresh_indicator(&mut self) {
+        let previous = self.phase;
         self.phase = self.aggregate();
-        let look = match self.phase {
-            PHASE_BLACKOUT if self.blink_on => Some(hud::Look::Warning),
-            PHASE_LIVE => Some(hud::Look::Dot),
-            _ => None,
+        let look = hud::Look {
+            warning: self.alerts.warning && self.phase == PHASE_BLACKOUT && self.blink_on,
+            dot: self.alerts.warning && self.phase == PHASE_LIVE,
+            pixel: self.alerts.pixel && self.phase != PHASE_IDLE,
         };
-        if let Err(error) = self.hud.show(look) {
+        if let Err(error) = self.hud.show(Some(look)) {
             self.show_message(Some(error.to_string()));
         }
+        self.fire_alerts(previous);
         let (text, activity) = match self.phase {
             PHASE_BLACKOUT => ("有程序刚刚打开了摄像头：画面暂时是黑的", Activity::Blackout),
             PHASE_LIVE => ("有程序正在使用摄像头", Activity::Live),
@@ -381,14 +395,55 @@ impl App {
             hero.activity = activity;
         }
         self.hero_canvas.redraw();
-        if let Some(tray) = &self.tray {
-            tray.set_tooltip(if self.phase == PHASE_IDLE {
-                "DefinerC"
-            } else {
-                text
-            });
-        }
         self.refresh_camera_states();
+    }
+
+    /// The one-shot channels, played when a camera has just been opened. They
+    /// only fire on the edge, so a camera that stays open does not repeat them.
+    fn fire_alerts(&mut self, previous: u8) {
+        if self.phase != PHASE_BLACKOUT || previous == PHASE_BLACKOUT {
+            return;
+        }
+        if self.alerts.sound {
+            let now = Instant::now();
+            let quiet = self
+                .last_sound
+                .is_some_and(|at| now.duration_since(at) < Duration::from_secs(3));
+            if !quiet {
+                self.last_sound = Some(now);
+                alerts::play(self.alerts.sound_kind, &self.alerts.sound_file);
+            }
+        }
+        if self.alerts.toast {
+            if let Some(tray) = &self.tray {
+                let (title, body) = alerts::toast_text();
+                tray.balloon(title, body);
+            }
+        }
+    }
+
+    /// Stores the chosen channels and brings the indicator in line with them.
+    fn apply_alerts(&mut self) {
+        if let Err(error) = alerts::save(&self.alerts) {
+            self.show_message(Some(error));
+        }
+        self.refresh_indicator();
+    }
+
+    /// Shows what a camera being opened looks like with the channels chosen:
+    /// the sound and the notification at once, the screen parts for as long as
+    /// the delay lasts.
+    fn test_alerts(&mut self) {
+        if self.alerts.sound {
+            alerts::play(self.alerts.sound_kind, &self.alerts.sound_file);
+        }
+        if self.alerts.toast {
+            if let Some(tray) = &self.tray {
+                let (title, body) = alerts::toast_text();
+                tray.balloon(title, body);
+            }
+        }
+        self.preview_indicator();
     }
 
     /// Called on every blink: turns the exclamation mark on and off.
@@ -460,6 +515,7 @@ impl App {
     /// The user asked to end the app.
     fn quit(&mut self) {
         self.ctx = None;
+        alerts::silence();
         // Never block the UI thread on a camera read / MFShutdown while exiting.
         self.stop_preview_for_quit();
         if let Some(tray) = self.tray.take() {
@@ -1335,6 +1391,48 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
     general_group.set_child(&general_inner);
     root.append(&general_group);
 
+    // --- how the app says that a camera was opened
+    let alerts_group = ui.group("提示方式（可多选，都不抢焦点）")?;
+    alerts_group.set_sizing(Sizing::fill_width());
+    let alerts_inner = ui.stack(Orientation::Vertical)?;
+    alerts_inner.set_sizing(Sizing::fill_width());
+    alerts_inner.set_align(Align::Fill);
+    alerts_inner.set_spacing(8.0);
+    let warning_check = ui.checkbox("屏幕红色警示（明显：别人一眼能看出有人在看摄像头）")?;
+    warning_check.set_sizing(Sizing::new().min_height(TOUCH_HEIGHT));
+    let pixel_check = ui.checkbox("伪装坏点（屏幕上多一个像坏点的小灰点，只有你知道在哪）")?;
+    pixel_check.set_sizing(Sizing::new().min_height(TOUCH_HEIGHT));
+    let sound_check = ui.checkbox("提示音（听起来像聊天软件收到消息）")?;
+    sound_check.set_sizing(Sizing::new().min_height(TOUCH_HEIGHT));
+    let sound_combo = ui.combo_box()?;
+    sound_combo.set_items(&["内置叮咚", "系统设备连接音", "自定义音频文件"]);
+    sound_combo.set_sizing(field_sizing());
+    let sound_file_input = ui.text_input("")?;
+    sound_file_input.set_placeholder("自定义音频文件，例如 D:\\sounds\\ding.wav");
+    sound_file_input.set_sizing(field_sizing());
+    let toast_check = ui.checkbox("伪装系统通知（显卡驱动更新之类的气泡）")?;
+    toast_check.set_sizing(Sizing::new().min_height(TOUCH_HEIGHT));
+    let test_button = ui.button("试一下")?;
+    test_button.set_tooltip(Some("把勾选的提示方式各演示一遍"));
+    test_button.set_sizing(field_sizing());
+    let alerts_hint = ui.label(
+        "声音和通知只在摄像头刚被打开的那一下响一次，之后不再重复。\
+         伪装类提示的目的就是让别人以为那是系统或聊天软件的消息，所以别指望它醒目。",
+    )?;
+    alerts_hint.set_wrap(true);
+    alerts_hint.set_style(TextStyle::Caption);
+    alerts_hint.set_color(TextColor::Secondary);
+    alerts_inner.append(&warning_check);
+    alerts_inner.append(&pixel_check);
+    alerts_inner.append(&sound_check);
+    alerts_inner.append(&sound_combo);
+    alerts_inner.append(&sound_file_input);
+    alerts_inner.append(&toast_check);
+    alerts_inner.append(&test_button);
+    alerts_inner.append(&alerts_hint);
+    alerts_group.set_child(&alerts_inner);
+    root.append(&alerts_group);
+
     // --- actions: one row on wide windows, a column on narrow ones
     let row = ui.stack(Orientation::Vertical)?;
     row.set_sizing(Sizing::fill_width());
@@ -1436,6 +1534,14 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         uninstall_button: uninstall_button.clone(),
         autostart_toggle: autostart_toggle.clone(),
         pause_toggle: pause_toggle.clone(),
+        alerts: alerts::load(),
+        warning_check: warning_check.clone(),
+        pixel_check: pixel_check.clone(),
+        sound_check: sound_check.clone(),
+        toast_check: toast_check.clone(),
+        sound_combo: sound_combo.clone(),
+        sound_file_input: sound_file_input.clone(),
+        last_sound: None,
         delay_slider: delay_slider.clone(),
         blur_slider: blur_slider.clone(),
         fps_slider: fps_slider.clone(),
@@ -1467,6 +1573,17 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
     // next blink runs it.
     let later: Later = Rc::new(RefCell::new(Vec::new()));
     app.borrow_mut().ctx = Some((Rc::clone(&app), Rc::clone(&later)));
+    {
+        // The controls show what was stored, without telling the app again.
+        let state = app.borrow_mut();
+        let chosen = state.alerts.clone();
+        state.warning_check.set_checked(chosen.warning);
+        state.pixel_check.set_checked(chosen.pixel);
+        state.sound_check.set_checked(chosen.sound);
+        state.toast_check.set_checked(chosen.toast);
+        state.sound_combo.set_selected(chosen.sound_kind as usize);
+        state.sound_file_input.set_text(&chosen.sound_file);
+    }
 
     // The hook's reports cross to the UI thread through a channel.
     let pipe_app = Rc::clone(&app);
@@ -1551,6 +1668,72 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         let app = Rc::clone(&app);
         let later = Rc::clone(&later);
         pause_toggle.on_toggle(move |on| with(Rc::clone(&app), Rc::clone(&later), move |app| app.set_paused(on)));
+    }
+    {
+        let app = Rc::clone(&app);
+        let later = Rc::clone(&later);
+        warning_check.on_toggle(move |on| {
+            with(Rc::clone(&app), Rc::clone(&later), move |app| {
+                app.alerts.warning = on;
+                app.apply_alerts();
+            })
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let later = Rc::clone(&later);
+        pixel_check.on_toggle(move |on| {
+            with(Rc::clone(&app), Rc::clone(&later), move |app| {
+                app.alerts.pixel = on;
+                app.apply_alerts();
+            })
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let later = Rc::clone(&later);
+        sound_check.on_toggle(move |on| {
+            with(Rc::clone(&app), Rc::clone(&later), move |app| {
+                app.alerts.sound = on;
+                app.apply_alerts();
+            })
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let later = Rc::clone(&later);
+        toast_check.on_toggle(move |on| {
+            with(Rc::clone(&app), Rc::clone(&later), move |app| {
+                app.alerts.toast = on;
+                app.apply_alerts();
+            })
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let later = Rc::clone(&later);
+        sound_combo.on_select(move |index| {
+            with(Rc::clone(&app), Rc::clone(&later), move |app| {
+                app.alerts.sound_kind = (index as u8).min(alerts::SOUND_CUSTOM);
+                app.apply_alerts();
+            })
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let later = Rc::clone(&later);
+        sound_file_input.on_change(move |text| {
+            let text = text.to_string();
+            with(Rc::clone(&app), Rc::clone(&later), move |app| {
+                app.alerts.sound_file = alerts::resolve_custom(&text);
+                app.apply_alerts();
+            })
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let later = Rc::clone(&later);
+        test_button.on_click(move || with(Rc::clone(&app), Rc::clone(&later), |app| app.test_alerts()));
     }
     {
         let app = Rc::clone(&app);

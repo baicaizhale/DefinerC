@@ -103,6 +103,11 @@ dist\dmft\definerc_dmft.dll
 - **退出卡顿**：不要在 UI 线程 `join` 预览线程或调 `MFShutdown`；`Preview::signal_stop()` 仅置标志并 detach，退出顺序 `hud.hide()` → `hud.close()` → `tray.remove()` → `ui.quit()`。
 - **实时预览解码**：`Frame` 带会话 id，`on_preview_frame` 丢弃 id 不匹配的帧。不要信任 `MF_MT_DEFAULT_STRIDE`（可能缺失或与实际格式不符），`effective_stride()` 按缓冲区长度推导步幅；RGB32 每行是 `w * 4` 字节而非 `w`。首帧解码结果写 `%TEMP%\DefinerC-preview.log`。
 - **MJPG 黑屏期**：无法原地涂黑的 MJPG 帧采用丢帧（日志 `dropping frames during blackout`）；颜色流优先协商未压缩格式。
+- **提示通道（`alerts.rs`）**：四个互相独立的通道，配置存在 `%ProgramData%\DefinerC\alerts.json`（与 `settings.json` 分开，DMFT 不读它）：`warning`（屏幕红色警示）、`pixel`（伪装坏点）、`sound`（提示音）、`toast`（伪装系统通知）。声音与通知只在相位进入 `PHASE_BLACKOUT` 的那条边上触发一次，且声音最短间隔 3 秒，避免摄像头反复开关时变成机关枪。
+- **提示音**：`PlaySoundW` 异步播放，三种来源：程序内合成的 16 bit 单声道 WAV（`SND_MEMORY`，缓冲区放在 `OnceLock` 里，异步播放期间不会被释放）、`%SystemRoot%\Media` 下的系统音（`SND_FILENAME`）、用户填的路径。找不到文件时回落到内置铃声。
+- **伪装通知**：走托盘图标的 `NIF_INFO` 气泡（`tray::Tray::balloon`），不弹窗口、不抢焦点；文案只报小更新和小清理，不写「即将重启」这类会让共用电脑上的别人惊慌的内容。
+- **伪装坏点**：`hud::Look` 从枚举改成 `{warning, dot, pixel}` 三个独立布尔，窗口区域用 `CombineRgn(RGN_OR)` 合并；只开 `pixel` 时窗口挪到屏幕 63% / 41% 处，画一个 2 逻辑像素的灰点。
+- **托盘悬停文字**：自 0.1.8 起固定为 `DefinerC`，不随摄像头状态变化（`Tray::set_tooltip` 已删除），否则公共电脑上会被一眼看出。
 - **DMFT DLL 同步**：改动 DMFT 后要同步 `target/release/definerc_dmft.dll`、`dist/dmft/`、`dist/DefinerC-win-x64/dist/dmft/` 与已安装的 `%ProgramData%\DefinerC\`；对比 sha256 并核对 `dmft.log` 时间戳确认加载的是新版本。
 - **`irm | iex` 一行安装**：PowerShell 5.1 在无 charset 时会按系统 ANSI 解码，部分宿主用 `iex` 解析 `<# ... #>` 多行注释会报「多行注释中缺少终止符 `#>`」。发布端 `_headers` 显式声明 UTF-8 Content-Type、脚本头使用 `#` 单行注释；如仍受宿主差异影响，可用 `& ([scriptblock]::Create((irm <url>/install.ps1)))` 或先下载到文件再 `-File` 执行。更新器使用 WinHTTP，对 `127.0.0.1` / `localhost` 用 `WINHTTP_ACCESS_TYPE_NO_PROXY`，避免系统代理拦截回环测试。
 - **命名约定**：`DefinerC`（产品名）、`definerc`（crate/路径）、`DEFINERC`（环境变量前缀）。CLSID GUID `{20195221-D3E8-4105-9AAB-877ABFEF000E}` 与 DMFT ping 魔数前缀 `0x5045_0000` 保持不变（用于安装前校验 DLL 身份）。
