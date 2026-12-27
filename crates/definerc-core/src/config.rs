@@ -7,7 +7,7 @@
 //! format is fixed and this code must not panic inside a camera host.
 //!
 //! ```text
-//! {"version":1,"delay_ms":5000,"blur_pct":0,"max_fps":0}
+//! {"version":1,"delay_ms":5000,"blur_pct":0,"max_fps":0,"downscale":0}
 //! ```
 //!
 //! * `delay_ms`: 0..=10000 — how long a color stream shows black at the start
@@ -16,6 +16,8 @@
 //!   the delay; 0 means no blur.
 //! * `max_fps`: 0..=30 — visual update limit; 0 means unlimited. Above the
 //!   limit the last frame is repeated (frozen) instead of dropping samples.
+//! * `downscale`: 0..=8 — resolution reduction factor; 0 or 1 means no
+//!   reduction, N means every N x N source pixels become one pixel.
 
 use std::path::{Path, PathBuf};
 
@@ -25,12 +27,15 @@ pub const DEFAULT_BLUR_PCT: u32 = 0;
 pub const MAX_BLUR_PCT: u32 = 100;
 pub const DEFAULT_MAX_FPS: u32 = 0;
 pub const MAX_FPS_LIMIT: u32 = 30;
+pub const DEFAULT_DOWNSCALE: u32 = 0;
+pub const MAX_DOWNSCALE: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub delay_ms: u32,
     pub blur_pct: u32,
     pub max_fps: u32,
+    pub downscale: u32,
 }
 
 impl Default for Settings {
@@ -39,6 +44,7 @@ impl Default for Settings {
             delay_ms: DEFAULT_DELAY_MS,
             blur_pct: DEFAULT_BLUR_PCT,
             max_fps: DEFAULT_MAX_FPS,
+            downscale: DEFAULT_DOWNSCALE,
         }
     }
 }
@@ -49,6 +55,7 @@ impl Settings {
             delay_ms: self.delay_ms.min(MAX_DELAY_MS),
             blur_pct: self.blur_pct.min(MAX_BLUR_PCT),
             max_fps: self.max_fps.min(MAX_FPS_LIMIT),
+            downscale: self.downscale.min(MAX_DOWNSCALE),
         }
     }
 }
@@ -81,6 +88,7 @@ fn parse(text: &str) -> Settings {
         delay_ms: field(text, "\"delay_ms\"").unwrap_or(DEFAULT_DELAY_MS),
         blur_pct: field(text, "\"blur_pct\"").unwrap_or(DEFAULT_BLUR_PCT),
         max_fps: field(text, "\"max_fps\"").unwrap_or(DEFAULT_MAX_FPS),
+        downscale: field(text, "\"downscale\"").unwrap_or(DEFAULT_DOWNSCALE),
     }
     .clamp()
 }
@@ -108,8 +116,8 @@ pub fn save(settings: &Settings) -> Result<(), String> {
     }
     let tmp = path.with_extension("json.tmp");
     let text = format!(
-        "{{\"version\":1,\"delay_ms\":{},\"blur_pct\":{},\"max_fps\":{}}}\n",
-        settings.delay_ms, settings.blur_pct, settings.max_fps
+        "{{\"version\":1,\"delay_ms\":{},\"blur_pct\":{},\"max_fps\":{},\"downscale\":{}}}\n",
+        settings.delay_ms, settings.blur_pct, settings.max_fps, settings.downscale
     );
     std::fs::write(&tmp, text).map_err(|e| format!("无法写入 {}: {e}", tmp.display()))?;
     // On Windows rename cannot replace an existing file; removing first leaves
@@ -135,7 +143,8 @@ mod tests {
 
     #[test]
     fn clamps() {
-        let s = Settings { delay_ms: 99_999, blur_pct: 200, max_fps: 120 }.clamp();
-        assert_eq!(s, Settings { delay_ms: 10_000, blur_pct: 100, max_fps: 30 });
+        let s = Settings { delay_ms: 99_999, blur_pct: 200, max_fps: 120, downscale: 99 }.clamp();
+        assert_eq!(s, Settings { delay_ms: 10_000, blur_pct: 100, max_fps: 30, downscale: 8 });
+        assert_eq!(parse(r#"{"downscale":4}"#).downscale, 4);
     }
 }

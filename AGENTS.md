@@ -11,7 +11,7 @@ DefinerC 是 Windows 摄像头防偷拍工具。它通过 **Device MFT（DMFT）
 - 最大 FPS：通过重复上一帧定格实现。
 - 主程序：WinUI 3（`naui 0.21`）托盘程序，提供摄像头状态、实时预览、参数滑块、安装/卸载保护、开机自启与状态指示器（HUD）。
 - 状态管道：`\\.\pipe\DefinerCCameraState`，上报/聚合相机状态：`BLACKOUT(1) > LIVE(2) > IDLE(0)`。
-- 共享配置：`%ProgramData%\DefinerC\settings.json`，形如 `{"version":1,"delay_ms":5000,"blur_pct":0,"max_fps":0}`；DMFT 每 500ms 重读配置并检查 `dmft.off` 暂停开关。
+- 共享配置：`%ProgramData%\DefinerC\settings.json`，形如 `{"version":1,"delay_ms":5000,"blur_pct":0,"max_fps":0,"downscale":0}`；DMFT 每 500ms 重读配置并检查 `dmft.off` 暂停开关。
 - 后台日志：`%TEMP%\DefinerC-ui.log`、`DefinerC-startup.log`、`DefinerC-script.log`、`DefinerC-preview.log`、`DefinerC-update.log`、`%ProgramData%\DefinerC\dmft.log`。
 
 ## 2. 架构
@@ -102,6 +102,7 @@ dist\dmft\definerc_dmft.dll
 - **Win32 回调重入**：`Shell_NotifyIconW` / `DestroyWindow` 会同步回调 `window_proc`；`tray.rs` 全程使用 `try_borrow` 并先复制 `nid` 再调 API，`window_proc` 整体 `catch_unwind`。
 - **退出卡顿**：不要在 UI 线程 `join` 预览线程或调 `MFShutdown`；`Preview::signal_stop()` 仅置标志并 detach，退出顺序 `hud.hide()` → `hud.close()` → `tray.remove()` → `ui.quit()`。
 - **实时预览解码**：`Frame` 带会话 id，`on_preview_frame` 丢弃 id 不匹配的帧。不要信任 `MF_MT_DEFAULT_STRIDE`（可能缺失或与实际格式不符），`effective_stride()` 按缓冲区长度推导步幅；RGB32 每行是 `w * 4` 字节而非 `w`。首帧解码结果写 `%TEMP%\DefinerC-preview.log`。
+- **分辨率降低（`downscale.rs` + `FramePixels::downscale`）**：0 或 1 为关闭，2..=8 表示每 N×N 源像素取平均合成一个，帧尺寸不变所以不触发媒体类型重协商；4:2:0 / 4:2:2 的色度平面用 `max(1, N/2)`，与亮度块对齐。DMFT 先降分辨率再模糊，日志里记 `pixelated=` 计数。缺字段时默认 0，旧 `settings.json` 无需迁移。
 - **MJPG 黑屏期**：无法原地涂黑的 MJPG 帧采用丢帧（日志 `dropping frames during blackout`）；颜色流优先协商未压缩格式。
 - **提示通道（`alerts.rs`）**：四个互相独立的通道，配置存在 `%ProgramData%\DefinerC\alerts.json`（与 `settings.json` 分开，DMFT 不读它）：`warning`（屏幕红色警示）、`pixel`（伪装坏点）、`sound`（提示音）、`toast`（伪装系统通知）。声音与通知只在相位进入 `PHASE_BLACKOUT` 的那条边上触发一次，且声音最短间隔 3 秒，避免摄像头反复开关时变成机关枪。
 - **提示音**：`PlaySoundW` 异步播放，三种来源：程序内合成的 16 bit 单声道 WAV（`SND_MEMORY`，缓冲区放在 `OnceLock` 里，异步播放期间不会被释放）、`%SystemRoot%\Media` 下的系统音（`SND_FILENAME`）、用户填的路径。找不到文件时回落到内置铃声。

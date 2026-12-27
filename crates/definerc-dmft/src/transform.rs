@@ -44,6 +44,7 @@ static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 const WARN_CANNOT_BLACKEN: u32 = 1;
 const WARN_PREFILLED_SAMPLE: u32 = 2;
 const WARN_CANNOT_BLUR: u32 = 4;
+const WARN_CANNOT_DOWNSCALE: u32 = 8;
 
 // ---------------------------------------------------------------------------
 // Stream tables
@@ -121,6 +122,7 @@ struct State {
     frames_black: u64,
     frames_dropped: u64,
     frames_blurred: u64,
+    frames_pixelated: u64,
     frames_frozen: u64,
     warnings: u32,
     /// False while the kill-switch file exists: pass everything through.
@@ -150,6 +152,7 @@ impl State {
             frames_black: 0,
             frames_dropped: 0,
             frames_blurred: 0,
+            frames_pixelated: 0,
             frames_frozen: 0,
             warnings: 0,
             blackout_enabled: true,
@@ -220,6 +223,7 @@ impl State {
             self.frames_black = 0;
             self.frames_dropped = 0;
             self.frames_blurred = 0;
+            self.frames_pixelated = 0;
             self.frames_frozen = 0;
             for o in &mut self.outputs {
                 o.last_sample = None;
@@ -234,19 +238,19 @@ impl State {
                 report::session_live(self.instance, 0);
             }
             dmlog::log(format!(
-                "#{} session start: {} (delay={}ms blur={}% max_fps={})",
+                "#{} session start: {} (delay={}ms blur={}% max_fps={} downscale={}x)",
                 self.instance,
                 if self.blackout_enabled { "blackout begins" } else { "kill switch active, passing through" },
-                self.settings.delay_ms, self.settings.blur_pct, self.settings.max_fps
+                self.settings.delay_ms, self.settings.blur_pct, self.settings.max_fps, self.settings.downscale
             ));
         } else if !active && self.session.active {
             self.session.active = false;
             self.config_check = None;
             report::session_end(self.instance);
             dmlog::log(format!(
-                "#{} session end: frames in={} out={} black={} dropped={} blurred={} frozen={}",
+                "#{} session end: frames in={} out={} black={} dropped={} blurred={} pixelated={} frozen={}",
                 self.instance, self.frames_in, self.frames_out, self.frames_black,
-                self.frames_dropped, self.frames_blurred, self.frames_frozen
+                self.frames_dropped, self.frames_blurred, self.frames_pixelated, self.frames_frozen
             ));
         }
     }
@@ -665,8 +669,29 @@ fn process_input(st: &mut State, stream: u32, psample: Ref<IMFSample>) -> Result
             out.last_sample = None;
             out.last_update = None;
         }
-        // Blur only frames that actually update the picture: a frozen frame was
-        // already blurred when it was first delivered.
+        // Reduce resolution first, then blur: the block averaging destroys fine
+        // detail outright, and blurring afterwards softens the block edges.
+        // Only frames that update the picture are touched: a frozen frame was
+        // already processed when it was first delivered.
+        if !frozen && color && st.settings.downscale > 1 {
+            let pixelated = match layout.as_ref() {
+                Some(layout) => match black::downscale_sample(&chosen, layout, st.settings.downscale) {
+                    Ok(true) => true,
+                    Ok(false) => false,
+                    Err(_) => false,
+                },
+                None => false,
+            };
+            if pixelated {
+                st.frames_pixelated += 1;
+            } else if st.warn(WARN_CANNOT_DOWNSCALE) {
+                dmlog::log(format!(
+                    "#{} cannot downscale {} frames; passing them through",
+                    st.instance,
+                    layout.map(|l| l.format.name()).unwrap_or("unknown")
+                ));
+            }
+        }
         if !frozen && color && st.settings.blur_pct > 0 {
             let blurred = match layout.as_ref() {
                 Some(layout) => match black::blur_sample(&chosen, layout, st.settings.blur_pct) {
@@ -691,9 +716,9 @@ fn process_input(st: &mut State, stream: u32, psample: Ref<IMFSample>) -> Result
 
     if st.frames_in % 300 == 1 {
         dmlog::log(format!(
-            "#{} streaming: frames in={} out={} black={} dropped={} blurred={} frozen={}",
+            "#{} streaming: frames in={} out={} black={} dropped={} blurred={} pixelated={} frozen={}",
             st.instance, st.frames_in, st.frames_out, st.frames_black,
-            st.frames_dropped, st.frames_blurred, st.frames_frozen
+            st.frames_dropped, st.frames_blurred, st.frames_pixelated, st.frames_frozen
         ));
     }
     if dmlog::is_verbose() {

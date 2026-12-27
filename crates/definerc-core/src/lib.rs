@@ -6,6 +6,7 @@ pub mod attrs;
 pub mod black;
 pub mod blur;
 pub mod config;
+pub mod downscale;
 pub mod log;
 pub mod report;
 pub mod sys;

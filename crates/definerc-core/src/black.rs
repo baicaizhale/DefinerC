@@ -10,7 +10,7 @@
 use windows::Win32::Media::MediaFoundation::*;
 use windows_core::{Interface, Result};
 
-use crate::blur;
+use crate::{blur, downscale};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PixelFormat {
@@ -140,6 +140,13 @@ pub fn blacken_buffer(buffer: &IMFMediaBuffer, layout: &FrameLayout) -> Result<b
 /// the sample was modified.
 pub fn blur_sample(sample: &IMFSample, layout: &FrameLayout, pct: u32) -> Result<bool> {
     edit_sample(sample, layout, |pixels| pixels.blur(pct))
+}
+
+/// Reduces the effective resolution of the live picture by `factor` (every
+/// `factor` x `factor` source pixels become one). Returns whether the sample
+/// was modified.
+pub fn downscale_sample(sample: &IMFSample, layout: &FrameLayout, factor: u32) -> Result<bool> {
+    edit_sample(sample, layout, |pixels| pixels.downscale(factor))
 }
 
 /// Locks a single-buffer, system-memory sample and runs `f` on its pixels.
@@ -313,6 +320,102 @@ impl FramePixels {
                 let bpp = if self.layout.format == PixelFormat::Rgb32 { 4 } else { 3 };
                 let Some(mut raw) = self.read_rows(0, stride, h, stride) else { return false };
                 blur::blur_interleaved(&mut raw, w, h, bpp, r);
+                self.write_rows(0, stride, h, stride, &raw)
+            }
+        }
+    }
+
+    /// Lowers the effective resolution by `factor`: every `factor` x `factor`
+    /// block of source pixels is replaced by its average. Chroma planes get
+    /// half that factor, since they already cover two by two luma samples.
+    /// Bottom-up buffers are skipped, as with `blur`.
+    pub fn downscale(&mut self, factor: u32) -> bool {
+        if factor <= 1 || self.pitch <= 0 {
+            return false;
+        }
+        let f = factor as usize;
+        let cf = (f / 2).max(1);
+        let w = self.layout.width as usize;
+        let h = self.layout.height as usize;
+        let stride = self.pitch as usize;
+
+        match self.layout.format {
+            PixelFormat::Nv12 | PixelFormat::I420 | PixelFormat::Iyuv | PixelFormat::Yv12 => {
+                let Some(y) = self.read_rows(0, w, h, stride) else { return false };
+                let chroma_start = stride * h;
+                if self.layout.format == PixelFormat::Nv12 {
+                    let Some(uv) = self.read_rows(chroma_start, w, h / 2, stride) else { return false };
+                    let mut y = y;
+                    let mut uv = uv;
+                    downscale::pixelate_plane(&mut y, w, h, f);
+                    downscale::pixelate_plane(&mut uv, w, h / 2, cf);
+                    self.write_rows(0, w, h, stride, &y)
+                        && self.write_rows(chroma_start, w, h / 2, stride, &uv)
+                } else {
+                    let half = stride / 2;
+                    let chroma_h = h / 2;
+                    let Some(first) = self.read_rows(chroma_start, w / 2, chroma_h, half) else { return false };
+                    let Some(second) = self.read_rows(chroma_start + half * chroma_h, w / 2, chroma_h, half) else { return false };
+                    let mut first = first;
+                    let mut second = second;
+                    downscale::pixelate_plane(&mut first, w / 2, chroma_h, cf);
+                    downscale::pixelate_plane(&mut second, w / 2, chroma_h, cf);
+                    let mut y = y;
+                    downscale::pixelate_plane(&mut y, w, h, f);
+                    self.write_rows(0, w, h, stride, &y)
+                        && self.write_rows(chroma_start, w / 2, chroma_h, half, &first)
+                        && self.write_rows(chroma_start + half * chroma_h, w / 2, chroma_h, half, &second)
+                }
+            }
+            PixelFormat::Yuy2 | PixelFormat::Uyvy => {
+                let Some(mut raw) = self.read_rows(0, stride, h, stride) else { return false };
+                let mut y = vec![0u8; w * h];
+                let mut u = vec![0u8; (w / 2) * h];
+                let mut v = vec![0u8; (w / 2) * h];
+                let uyvy = self.layout.format == PixelFormat::Uyvy;
+                for row in 0..h {
+                    for pair in 0..w / 2 {
+                        let at = row * stride + pair * 4;
+                        let (u0, v0, y0, y1) = if uyvy {
+                            (raw[at], raw[at + 2], raw[at + 1], raw[at + 3])
+                        } else {
+                            (raw[at + 1], raw[at + 3], raw[at], raw[at + 2])
+                        };
+                        y[row * w + pair * 2] = y0;
+                        y[row * w + pair * 2 + 1] = y1;
+                        u[row * (w / 2) + pair] = u0;
+                        v[row * (w / 2) + pair] = v0;
+                    }
+                }
+                downscale::pixelate_plane(&mut y, w, h, f);
+                downscale::pixelate_plane(&mut u, w / 2, h, cf);
+                downscale::pixelate_plane(&mut v, w / 2, h, cf);
+                for row in 0..h {
+                    for pair in 0..w / 2 {
+                        let at = row * stride + pair * 4;
+                        let y0 = y[row * w + pair * 2];
+                        let y1 = y[row * w + pair * 2 + 1];
+                        let u0 = u[row * (w / 2) + pair];
+                        let v0 = v[row * (w / 2) + pair];
+                        if uyvy {
+                            raw[at] = u0;
+                            raw[at + 1] = y0;
+                            raw[at + 2] = v0;
+                            raw[at + 3] = y1;
+                        } else {
+                            raw[at] = y0;
+                            raw[at + 1] = u0;
+                            raw[at + 2] = y1;
+                            raw[at + 3] = v0;
+                        }
+                    }
+                }
+                self.write_rows(0, stride, h, stride, &raw)
+            }
+            PixelFormat::Rgb32 | PixelFormat::Rgb24 => {
+                let bpp = if self.layout.format == PixelFormat::Rgb32 { 4 } else { 3 };
+                let Some(mut raw) = self.read_rows(0, stride, h, stride) else { return false };
+                downscale::pixelate_interleaved(&mut raw, w, h, bpp, f);
                 self.write_rows(0, stride, h, stride, &raw)
             }
         }

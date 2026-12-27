@@ -316,9 +316,11 @@ struct App {
     delay_slider: naui::Slider,
     blur_slider: naui::Slider,
     fps_slider: naui::Slider,
+    downscale_slider: naui::Slider,
     delay_label: naui::Label,
     blur_label: naui::Label,
     fps_label: naui::Label,
+    downscale_label: naui::Label,
     suppress_sliders: Rc<Cell<bool>>,
     settings: Settings,
 
@@ -546,6 +548,7 @@ impl App {
         self.delay_slider.set_value(self.settings.delay_ms as f64 / 1000.0);
         self.blur_slider.set_value(self.settings.blur_pct as f64);
         self.fps_slider.set_value(self.settings.max_fps as f64);
+        self.downscale_slider.set_value(self.settings.downscale as f64);
         self.suppress_sliders.set(false);
         self.update_setting_labels();
     }
@@ -562,14 +565,22 @@ impl App {
             format!("最大 FPS：{}（重复上一帧定格）", self.settings.max_fps)
         };
         self.fps_label.set_text(&fps_text);
+        let downscale_text = if self.settings.downscale <= 1 {
+            "分辨率降低：不降低（原始像素）".to_string()
+        } else {
+            format!("分辨率降低：{} 倍（每 {}×{} 像素合成 1 个）",
+                self.settings.downscale, self.settings.downscale, self.settings.downscale)
+        };
+        self.downscale_label.set_text(&downscale_text);
     }
 
-    fn apply_settings(&mut self, delay_secs: f64, blur_pct: f64, max_fps: f64) {
+    fn apply_settings(&mut self, delay_secs: f64, blur_pct: f64, max_fps: f64, downscale: f64) {
         let delay_ms = ((delay_secs.clamp(0.0, 10.0) * 2.0).round() as u32) * 500;
         let new = Settings {
             delay_ms,
             blur_pct: blur_pct.round().clamp(0.0, 100.0) as u32,
             max_fps: max_fps.round().clamp(0.0, 30.0) as u32,
+            downscale: downscale.round().clamp(0.0, 8.0) as u32,
         };
         if new == self.settings {
             self.update_setting_labels();
@@ -1364,12 +1375,17 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
     let fps_label = ui.label("最大 FPS：不限（0 = 不限，1–30）")?;
     let fps_slider = ui.slider(0.0, 30.0)?;
     fps_slider.set_sizing(field_sizing());
+    let downscale_label = ui.label("分辨率降低：不降低（原始像素）")?;
+    let downscale_slider = ui.slider(0.0, 8.0)?;
+    downscale_slider.set_sizing(field_sizing());
     settings_inner.append(&delay_label);
     settings_inner.append(&delay_slider);
     settings_inner.append(&blur_label);
     settings_inner.append(&blur_slider);
     settings_inner.append(&fps_label);
     settings_inner.append(&fps_slider);
+    settings_inner.append(&downscale_label);
+    settings_inner.append(&downscale_slider);
     settings_group.set_child(&settings_inner);
     columns.append(&settings_group);
     root.append(&columns);
@@ -1545,9 +1561,11 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         delay_slider: delay_slider.clone(),
         blur_slider: blur_slider.clone(),
         fps_slider: fps_slider.clone(),
+        downscale_slider: downscale_slider.clone(),
         delay_label: delay_label.clone(),
         blur_label: blur_label.clone(),
         fps_label: fps_label.clone(),
+        downscale_label: downscale_label.clone(),
         suppress_sliders: Rc::new(Cell::new(false)),
         settings: status::load_settings(),
         camera_list: camera_list.clone(),
@@ -1744,7 +1762,7 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
             with(Rc::clone(&app), Rc::clone(&later), move |state| {
                 if !suppress.get() {
                     let settings = state.settings;
-                    state.apply_settings(value, settings.blur_pct as f64, settings.max_fps as f64);
+                    state.apply_settings(value, settings.blur_pct as f64, settings.max_fps as f64, settings.downscale as f64);
                 }
             });
         });
@@ -1758,7 +1776,7 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
             with(Rc::clone(&app), Rc::clone(&later), move |state| {
                 if !suppress.get() {
                     let settings = state.settings;
-                    state.apply_settings(settings.delay_ms as f64 / 1000.0, value, settings.max_fps as f64);
+                    state.apply_settings(settings.delay_ms as f64 / 1000.0, value, settings.max_fps as f64, settings.downscale as f64);
                 }
             });
         });
@@ -1772,7 +1790,26 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
             with(Rc::clone(&app), Rc::clone(&later), move |state| {
                 if !suppress.get() {
                     let settings = state.settings;
-                    state.apply_settings(settings.delay_ms as f64 / 1000.0, settings.blur_pct as f64, value);
+                    state.apply_settings(settings.delay_ms as f64 / 1000.0, settings.blur_pct as f64, value, settings.downscale as f64);
+                }
+            });
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let later = Rc::clone(&later);
+        let suppress = Rc::clone(&app.borrow().suppress_sliders);
+        downscale_slider.on_change(move |value| {
+            let suppress = Rc::clone(&suppress);
+            with(Rc::clone(&app), Rc::clone(&later), move |state| {
+                if !suppress.get() {
+                    let settings = state.settings;
+                    state.apply_settings(
+                        settings.delay_ms as f64 / 1000.0,
+                        settings.blur_pct as f64,
+                        settings.max_fps as f64,
+                        value,
+                    );
                 }
             });
         });
