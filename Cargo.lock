@@ -68,15 +68,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cam-harness"
-version = "0.1.0"
-dependencies = [
- "definerc-cam",
- "windows",
- "windows-core",
-]
-
-[[package]]
 name = "cam-probe"
 version = "0.1.0"
 dependencies = [
@@ -140,14 +131,6 @@ dependencies = [
  "definerc-core",
  "naui",
  "naui-winui3",
- "windows",
- "windows-core",
-]
-
-[[package]]
-name = "definerc-cam"
-version = "0.1.0"
-dependencies = [
  "windows",
  "windows-core",
 ]

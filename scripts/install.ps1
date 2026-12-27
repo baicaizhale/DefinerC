@@ -1,24 +1,18 @@
-<#
-.SYNOPSIS
-    One-command installer for DefinerC: downloads the package into
-    D:\DefinerC, installs the camera protection (elevated) and starts the app.
-
-.EXAMPLE
-    # One-liner (after the release host is up):
-    powershell -ExecutionPolicy Bypass -Command "irm https://<host>/install.ps1 | iex"
-
-    # With custom options:
-    & ([scriptblock]::Create((irm https://<host>/install.ps1))) -InstallDir D:\DefinerC
-
-    # Offline / local test from a zip already on disk:
-    powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -ZipPath dist\DefinerC-win-x64.zip -NoInstallProtection -NoLaunch
-
-.NOTES
-    ASCII only on purpose: Windows PowerShell 5.1 misreads UTF-8 without BOM.
-#>
+# One-command installer for DefinerC: downloads the package into
+# C:\DefinerC, installs the camera protection (elevated) and starts the app.
+#
+# One-liner (after the release host is up):
+#   powershell -ExecutionPolicy Bypass -Command "irm https://<host>/install.ps1 | iex"
+# With custom options:
+#   & ([scriptblock]::Create((irm https://<host>/install.ps1))) -InstallDir C:\DefinerC
+# Offline / local test from a zip already on disk:
+#   powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -ZipPath dist\DefinerC-win-x64.zip -NoInstallProtection -NoLaunch
+#
+# ASCII only on purpose: Windows PowerShell 5.1 misreads UTF-8 without BOM.
+# Single-line comments only: some PowerShell hosts misparse <# ... #> through irm | iex.
 [CmdletBinding()]
 param(
-    [string]$InstallDir = 'D:\DefinerC',
+    [string]$InstallDir = 'C:\DefinerC',
     [string]$BaseUrl = '__DEFINERC_BASE_URL__',
     [string]$ZipPath = '',
     [string]$ExpectedSha256 = '',
@@ -77,6 +71,10 @@ if ($BaseUrl -eq '__DEFINERC_BASE_URL__') { $BaseUrl = '' }
 
 if ([string]::IsNullOrWhiteSpace($InstallDir)) { Fail 'InstallDir must not be empty.' }
 $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+$driveRoot = [IO.Path]::GetPathRoot($InstallDir)
+if (-not (Test-Path -LiteralPath $driveRoot)) {
+    Fail "Drive $driveRoot does not exist. Pass -InstallDir to choose an existing drive."
+}
 if ($InstallDir.Length -le 3 -or $InstallDir -eq $env:SystemDrive.TrimEnd(':')) {
     Fail "Refusing to install directly into a drive root: $InstallDir"
 }

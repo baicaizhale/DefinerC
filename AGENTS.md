@@ -82,7 +82,7 @@ dist\dmft\definerc_dmft.dll
 
 ## 5. 安装与发布体系
 
-- `scripts/install.ps1`：默认把程序安装到 `D:\DefinerC`（`-InstallDir` 可改），支持本地 zip（`-ZipPath`）或远程 `manifest.json` + 版本化 zip；下载后校验 SHA256，提权运行 `scripts\dmft-install.ps1 -Force` 安装保护，再启动托盘程序。重复运行即更新。支持 `-DryRun`、`-NoInstallProtection`、`-NoRestartFrameServer`、`-NoLaunch`。
+- `scripts/install.ps1`：默认把程序安装到 `C:\DefinerC`（`-InstallDir` 可改），支持本地 zip（`-ZipPath`）或远程 `manifest.json` + 版本化 zip；下载后校验 SHA256，提权运行 `scripts\dmft-install.ps1 -Force` 安装保护，再启动托盘程序。重复运行即更新。支持 `-DryRun`、`-NoInstallProtection`、`-NoRestartFrameServer`、`-NoLaunch`。
 - `scripts/dev/make-release.ps1`：构建并生成 `dist\release\`，包含烘焙了 `-BaseUrl` 的 `install.ps1`、`manifest.json`（版本、build 号、zipUrl、sha256、size）、`packages\DefinerC-<version>.zip` 与 `_headers`（manifest/install 用 `no-store`，packages 用 `immutable`）。`-Upload` 支持 Pages、Workers 静态资源与 R2；Pages 首次部署会自动通过 REST API 创建项目。
 - 默认更新源为 `https://update.definerc.baicaizhale.cn`，可用 `-BaseUrl` 覆盖；也可以在 Cloudflare Pages 上自建部署后用新域名重新生成发布目录。
 - 托管要点：通过 Pages REST API 添加自定义域名**不会**自动创建 DNS 记录，需要另行添加指向 `<project>.pages.dev` 的 CNAME；证书签发前域名处于 `pending`、HTTPS 握手失败属正常现象。

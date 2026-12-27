@@ -99,9 +99,11 @@ $installBaked = [regex]::Replace(
 $headers = @"
 /manifest.json
   Cache-Control: no-store
+  Content-Type: application/json; charset=utf-8
 
 /install.ps1
   Cache-Control: no-store
+  Content-Type: text/plain; charset=utf-8
 
 /packages/*
   Cache-Control: public, max-age=31536000, immutable
