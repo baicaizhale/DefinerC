@@ -431,11 +431,29 @@ pub fn check_and_prepare() -> Result<Option<ReadyUpdate>, String> {
     let part_count = json_string(&manifest, "partCount")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-    let download = if let (Some(dir_rel), count) = (part_dir, part_count) {
-        if count > 0 {
-            let base = resolve_zip_url(&manifest_url, dir_rel.trim_end_matches('/'));
-            log(&format!("downloading {count} parts in parallel from {base}"));
-            download_parts(&base, &parts_dir, &zip_path, count, PART_SIZE)
+    let mut part_bases = Vec::new();
+    if let Some(primary) = json_string(&manifest, "partBaseUrl") {
+        let primary = primary.trim_end_matches('/');
+        if !primary.is_empty() {
+            part_bases.push(primary.to_string());
+        }
+    }
+    if let Some(dir_rel) = part_dir {
+        part_bases.push(resolve_zip_url(&manifest_url, dir_rel.trim_end_matches('/')));
+    }
+    let download = if part_count > 0 && !part_bases.is_empty() {
+        let mut result = Err("no part source".to_string());
+        for base in &part_bases {
+            let _ = fs::remove_dir_all(&parts_dir);
+            log(&format!("downloading {part_count} parts in parallel from {base}"));
+            result = download_parts(base, &parts_dir, &zip_path, part_count, PART_SIZE);
+            if result.is_ok() {
+                break;
+            }
+            log(&format!("part source failed: {}", result.as_ref().unwrap_err()));
+        }
+        if result.is_ok() {
+            result
         } else {
             download_single(&zip_url, &zip_path)
         }

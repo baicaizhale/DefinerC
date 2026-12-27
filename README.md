@@ -37,7 +37,7 @@ irm update.definerc.baicaizhale.cn/install.ps1|iex
 
 安装包有 20 MB 左右，里面大部分是随包附带的 Windows App SDK 运行库。默认更新源在境外，大陆访问容易受跨境线路波动影响。0.1.10 起做了这些处理：
 
-- **分片并发下载**：发布时把 zip 切成 3 MB 一片，安装脚本和程序内置更新最多开 6 条连接同时拉，单片失败只重下这一片。内置更新还会把已下好的分片留在临时目录，下一轮检查只补缺的片。一键安装命令不用改。
+- **分片并发下载 + 国内 CDN**：发布时把 zip 切成 3 MB 一片，放到公开镜像仓库由 jsDelivr 公共 CDN 分发，安装脚本和程序内置更新最多开 6 条连接同时拉，单片失败只重下这一片，并自动回退到更新源和完整 zip。内置更新还会把已下好的分片留在临时目录，下一轮检查只补缺的片。一键安装命令不用改。本机实测 21.6 MB 全部分片约 5 秒拉完；不同运营商和时段会有波动。
 - **离线装**：在一台机器上下载好 `DefinerC-<版本>.zip`，拷到 U 盘，在目标电脑上运行 `& ([scriptblock]::Create((irm update.definerc.baicaizhale.cn/install.ps1))) -ZipPath D:\DefinerC-0.1.10.zip`。安装脚本只有几 KB，不占下载时间。
 - **局域网自建源**：把 `manifest.json` 和 `packages\DefinerC-<版本>.zip` 放到一台内网电脑的目录里，跑 `python -m http.server 8000`，其他电脑用 `-BaseUrl http://192.168.1.10:8000` 安装；程序内置更新也可以设用户环境变量 `DEFINERC_UPDATE_URL=http://192.168.1.10:8000/manifest.json` 走内网。
 - **换个大文件地址**：如果你自己有更快的静态托管，发布时加 `-ZipBaseUrl` 指向那个目录，`manifest.json` 里的 `zipUrl` 就会写成绝对地址，一键安装命令和程序内置更新都不用改。安装脚本和清单仍留在原更新源，只把大文件挪走。注意分片仍从 `BaseUrl` 拉取。

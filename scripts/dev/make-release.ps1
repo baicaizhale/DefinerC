@@ -12,10 +12,16 @@
     canonical DefinerC update host (https://update.definerc.baicaizhale.cn).
 
 .PARAMETER ZipBaseUrl
-    Optional public base URL for the zip itself (e.g. a free Gitee raw or
-    release URL, or a LAN HTTP server). When set, manifest.json points zipUrl
-    there while install.ps1 and manifest.json stay on BaseUrl, so the small
-    files use one host and the 20 MB zip uses a faster one.
+    Optional public base URL for the zip itself (e.g. a LAN HTTP server). When
+    set, manifest.json points zipUrl there while install.ps1 and manifest.json
+    stay on BaseUrl, so the small files use one host and the 20 MB zip uses a
+    faster one.
+
+.PARAMETER PartsBaseUrl
+    Optional public base URL for the 3 MiB parts directory (e.g. a jsDelivr
+    mirror of a public Git repo). manifest.json records it as partBaseUrl;
+    downloaders try it first and fall back to BaseUrl/partDir. Do not include
+    a trailing slash.
 
 .PARAMETER Upload
     Upload with wrangler (needs wrangler login or CLOUDFLARE_API_TOKEN).
@@ -35,6 +41,7 @@ param(
     [string]$Bucket = 'definerc-releases',
     [string]$Version = '',
     [string]$ZipBaseUrl = '',
+    [string]$PartsBaseUrl = '',
     [string]$OutDir = '',
     [switch]$SkipBuild,
     [switch]$Upload
@@ -120,6 +127,9 @@ $manifest = [ordered]@{
     partDir     = $partDirRel
     partCount   = [string]$partCount
     baseUrl     = $BaseUrl
+}
+if ($PartsBaseUrl) {
+    $manifest['partBaseUrl'] = $PartsBaseUrl.TrimEnd('/')
 }
 $utf8 = New-Object Text.UTF8Encoding($false)
 [IO.File]::WriteAllText((Join-Path $OutDir 'manifest.json'), ($manifest | ConvertTo-Json -Depth 4), $utf8)
