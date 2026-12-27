@@ -73,15 +73,18 @@ Copy-Item -LiteralPath $zipSource -Destination $zipDest -Force
 $hash = (Get-FileHash -LiteralPath $zipDest -Algorithm SHA256).Hash.ToLowerInvariant()
 $size = (Get-Item -LiteralPath $zipDest).Length
 $relZip = "packages/$zipName"
+$dmftDll = Join-Path $root 'dist\dmft\definerc_dmft.dll'
+$dmftHash = if (Test-Path -LiteralPath $dmftDll) { (Get-FileHash -LiteralPath $dmftDll -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
 
 $manifest = [ordered]@{
-    name    = 'DefinerC'
-    version = $Version
-    build   = $buildNumber
-    zipUrl  = $relZip
-    sha256  = $hash
-    size    = $size
-    baseUrl = $BaseUrl
+    name        = 'DefinerC'
+    version     = $Version
+    build       = $buildNumber
+    zipUrl      = $relZip
+    sha256      = $hash
+    dmftSha256  = $dmftHash
+    size        = $size
+    baseUrl     = $BaseUrl
 }
 $utf8 = New-Object Text.UTF8Encoding($false)
 [IO.File]::WriteAllText((Join-Path $OutDir 'manifest.json'), ($manifest | ConvertTo-Json -Depth 4), $utf8)

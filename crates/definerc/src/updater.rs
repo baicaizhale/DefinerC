@@ -1,0 +1,637 @@
+//! Silent background update check and self-replacement.
+//!
+//! The running app downloads the signed-off release zip described by
+//! `manifest.json`, verifies its SHA256, and only acts when the user clicks
+//! "立即更新". Replacement runs in a detached copy of the same executable
+//! (`--apply-update`), so no PowerShell window or extra binary is involved and
+//! no UAC prompt appears unless the DMFT component itself changed.
+
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_CONNECT_TIMEOUT,
+    WINHTTP_OPTION_RECEIVE_TIMEOUT,
+};
+use windows::Win32::Storage::FileSystem::SYNCHRONIZE;
+use windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS;
+use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+use windows::core::{HSTRING, PCWSTR, w};
+
+pub const DEFAULT_MANIFEST_URL: &str = "https://update.definerc.baicaizhale.cn/manifest.json";
+
+#[derive(Clone, Debug)]
+pub struct ReadyUpdate {
+    pub version: String,
+    pub zip_path: PathBuf,
+    pub sha256: String,
+    pub dmft_sha256: String,
+}
+
+pub fn manifest_url() -> String {
+    std::env::var("DEFINERC_UPDATE_URL").unwrap_or_else(|_| DEFAULT_MANIFEST_URL.into())
+}
+
+pub fn enabled() -> bool {
+    std::env::var("DEFINERC_NO_UPDATE").as_deref() != Ok("1")
+}
+
+fn update_dir() -> PathBuf {
+    std::env::temp_dir().join("DefinerC-update")
+}
+
+pub fn log(message: &str) {
+    let path = std::env::temp_dir().join("DefinerC-update.log");
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 128 * 1024 {
+        let _ = fs::write(&path, b"");
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "[{secs}] {}", message.replace('\n', " | "));
+    }
+}
+
+type HttpHandle = *mut std::ffi::c_void;
+
+struct HttpSession(HttpHandle);
+
+impl Drop for HttpSession {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = WinHttpCloseHandle(self.0);
+        }
+    }
+}
+
+fn parse_url(url: &str) -> Result<(bool, String, u16, String), String> {
+    let (secure, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(format!("unsupported update URL: {url}"));
+    };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (host, port) = if let Some((host, port)) = authority.rsplit_once(':') {
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port in {url}"))?;
+        (host, port)
+    } else {
+        (authority, if secure { 443 } else { 80 })
+    };
+    if host.is_empty() {
+        return Err(format!("missing host in {url}"));
+    }
+    let path = if path.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{path}")
+    };
+    Ok((secure, host.to_string(), port, path))
+}
+
+fn http_get(url: &str, sink: &mut dyn Write) -> Result<(), String> {
+    let (secure, host, port, path) = parse_url(url)?;
+    unsafe {
+        let access = if host == "127.0.0.1" || host == "localhost" {
+            WINHTTP_ACCESS_TYPE_NO_PROXY
+        } else {
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
+        };
+        let session = WinHttpOpen(w!("DefinerC-Updater/0.1"), access, None, None, 0);
+        if session.is_null() {
+            return Err("WinHttpOpen failed".into());
+        }
+        let _session = HttpSession(session);
+        let host_w = HSTRING::from(&host);
+        let connect = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), port, 0);
+        if connect.is_null() {
+            return Err("WinHttpConnect failed".into());
+        }
+        let _connect = HttpSession(connect);
+        let path_w = HSTRING::from(&path);
+        let request = WinHttpOpenRequest(
+            connect,
+            w!("GET"),
+            PCWSTR(path_w.as_ptr()),
+            None,
+            None,
+            std::ptr::null(),
+            if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) },
+        );
+        if request.is_null() {
+            return Err("WinHttpOpenRequest failed".into());
+        }
+        let _request = HttpSession(request);
+        for option in [WINHTTP_OPTION_CONNECT_TIMEOUT, WINHTTP_OPTION_RECEIVE_TIMEOUT] {
+            let timeout = 12_000u32.to_le_bytes();
+            let _ = WinHttpSetOption(Some(request as *const std::ffi::c_void), option, Some(&timeout));
+        }
+        let headers: Vec<u16> = "Cache-Control: no-cache\r\n".encode_utf16().collect();
+        WinHttpSendRequest(request, Some(&headers), None, 0, 0, 0)
+            .map_err(|e| format!("WinHttpSendRequest: {e}"))?;
+        WinHttpReceiveResponse(request, std::ptr::null_mut())
+            .map_err(|e| format!("WinHttpReceiveResponse: {e}"))?;
+        loop {
+            let mut available = 0u32;
+            WinHttpQueryDataAvailable(request, &mut available)
+                .map_err(|e| format!("WinHttpQueryDataAvailable: {e}"))?;
+            if available == 0 {
+                break;
+            }
+            let mut buffer = vec![0u8; available as usize];
+            let mut read = 0u32;
+            WinHttpReadData(
+                request,
+                buffer.as_mut_ptr() as *mut std::ffi::c_void,
+                available,
+                &mut read,
+            )
+            .map_err(|e| format!("WinHttpReadData: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            sink.write_all(&buffer[..read as usize])
+                .map_err(|e| format!("write download: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Extracts the string value of a top-level JSON key. Manifest files are flat
+/// and produced by our own release script, so this avoids extra dependencies.
+fn json_string(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let from = json.find(&needle)? + needle.len();
+    let rest = json[from..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => return None,
+            },
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+pub fn version_newer(candidate: &str, current: &str) -> bool {
+    let parts = |s: &str| -> Vec<u64> {
+        s.split(|c: char| !c.is_ascii_digit())
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| p.parse().ok())
+            .collect()
+    };
+    let a = parts(candidate);
+    let b = parts(current);
+    for i in 0..a.len().max(b.len()) {
+        let av = *a.get(i).unwrap_or(&0);
+        let bv = *b.get(i).unwrap_or(&0);
+        if av != bv {
+            return av > bv;
+        }
+    }
+    false
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("read: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex(&hasher.finalize()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn resolve_zip_url(base: &str, rel: &str) -> String {
+    if rel.starts_with("http://") || rel.starts_with("https://") {
+        return rel.to_string();
+    }
+    let base = base.trim_end_matches('/');
+    let dir = base.rsplit_once('/').map(|(d, _)| d).unwrap_or(base);
+    format!("{dir}/{}", rel.trim_start_matches('/'))
+}
+
+fn save_ready(ready: &ReadyUpdate, path: &Path) -> Result<(), String> {
+    let text = format!(
+        "{{\n  \"version\": \"{}\",\n  \"zip_path\": \"{}\",\n  \"sha256\": \"{}\",\n  \"dmft_sha256\": \"{}\"\n}}\n",
+        ready.version.replace('\\', "\\\\").replace('"', "\\\""),
+        ready.zip_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\""),
+        ready.sha256,
+        ready.dmft_sha256,
+    );
+    fs::write(path, text).map_err(|e| format!("write ready marker: {e}"))
+}
+
+pub fn load_ready() -> Option<ReadyUpdate> {
+    let text = fs::read_to_string(update_dir().join("ready.json")).ok()?;
+    let unescape = |s: String| s.replace("\\\\", "\\").replace("\\\"", "\"");
+    let zip_path = PathBuf::from(unescape(json_string(&text, "zip_path")?));
+    if !zip_path.is_file() {
+        return None;
+    }
+    Some(ReadyUpdate {
+        version: json_string(&text, "version").unwrap_or_default(),
+        zip_path,
+        sha256: json_string(&text, "sha256").unwrap_or_default(),
+        dmft_sha256: json_string(&text, "dmft_sha256").unwrap_or_default(),
+    })
+}
+
+pub fn clear_ready() {
+    let _ = fs::remove_file(update_dir().join("ready.json"));
+}
+
+/// Downloads the manifest and, when a newer version exists, the zip. All
+/// failures stay in `%TEMP%\DefinerC-update.log`. Never shows a window.
+pub fn check_and_prepare() -> Result<Option<ReadyUpdate>, String> {
+    let base = manifest_url();
+    let manifest_url = if base.ends_with("/manifest.json") {
+        base.clone()
+    } else {
+        format!("{}/manifest.json", base.trim_end_matches('/'))
+    };
+    log(&format!("checking {manifest_url}"));
+    let mut manifest_bytes = Vec::new();
+    http_get(&manifest_url, &mut manifest_bytes)?;
+    let manifest = String::from_utf8_lossy(&manifest_bytes);
+    let version = json_string(&manifest, "version").ok_or("manifest has no version")?;
+    if !version_newer(&version, env!("CARGO_PKG_VERSION")) {
+        log(&format!("up to date (local {}, remote {version})", env!("CARGO_PKG_VERSION")));
+        return Ok(None);
+    }
+    let rel = json_string(&manifest, "zipUrl").ok_or("manifest has no zipUrl")?;
+    let sha256 = json_string(&manifest, "sha256").ok_or("manifest has no sha256")?;
+    let dmft_sha256 = json_string(&manifest, "dmftSha256").unwrap_or_default();
+    let zip_url = resolve_zip_url(&manifest_url, &rel);
+    let dir = update_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("create update dir: {e}"))?;
+    let zip_path = dir.join(format!("DefinerC-{version}.zip"));
+
+    log(&format!("downloading {zip_url}"));
+    {
+        let mut file = File::create(&zip_path).map_err(|e| format!("create zip: {e}"))?;
+        if let Err(error) = http_get(&zip_url, &mut file) {
+            let _ = fs::remove_file(&zip_path);
+            return Err(error);
+        }
+        file.flush().map_err(|e| format!("flush zip: {e}"))?;
+    }
+    let actual = sha256_file(&zip_path)?;
+    if !actual.eq_ignore_ascii_case(&sha256) {
+        let _ = fs::remove_file(&zip_path);
+        return Err(format!("SHA256 mismatch: expected {sha256}, got {actual}"));
+    }
+    let ready = ReadyUpdate {
+        version: version.clone(),
+        zip_path,
+        sha256,
+        dmft_sha256,
+    };
+    save_ready(&ready, &dir.join("ready.json"))?;
+    log(&format!("ready: version {version}, sha256 {actual}"));
+    Ok(Some(ready))
+}
+
+/// Launches a detached copy of this executable to replace the running files.
+/// The parent is expected to exit right after this returns.
+pub fn start_apply(ready: &ReadyUpdate, parent_pid: u32) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--apply-update")
+        .arg(&ready.zip_path)
+        .arg(parent_pid.to_string())
+        .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd.spawn()
+        .map_err(|e| format!("spawn updater: {e}"))?;
+    log(&format!("spawned updater for {} (parent {parent_pid})", ready.version));
+    Ok(())
+}
+
+fn copy_with_fallback(src: &Path, dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    match fs::copy(src, dest) {
+        Ok(_) => Ok(()),
+        Err(_) if dest.exists() => {
+            // Windows allows renaming a running exe or a loaded DLL.
+            let aside = dest.with_extension(format!("old.{}", std::process::id()));
+            fs::rename(dest, &aside)
+                .map_err(|e| format!("rename aside {}: {e}", dest.display()))?;
+            fs::copy(src, dest)
+                .map_err(|e| format!("copy {}: {e}", dest.display()))
+                .map(|_| ())
+        }
+        Err(e) => Err(format!("copy {}: {e}", dest.display())),
+    }
+}
+
+fn wait_for_parent(pid: u32) {
+    if pid == 0 {
+        std::thread::sleep(Duration::from_millis(1500));
+        return;
+    }
+    unsafe {
+        match OpenProcess(PROCESS_ACCESS_RIGHTS(SYNCHRONIZE.0), false, pid) {
+            Ok(handle) if !handle.is_invalid() => {
+                let _ = WaitForSingleObject(handle, 10_000);
+                let _ = CloseHandle(handle);
+            }
+            _ => std::thread::sleep(Duration::from_millis(1500)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn version_comparison() {
+        assert!(version_newer("0.2.0", "0.1.0"));
+        assert!(version_newer("1.0.0", "0.9.9"));
+        assert!(!version_newer("0.1.0", "0.1.0"));
+        assert!(!version_newer("0.1.0", "0.2.0"));
+    }
+
+    #[test]
+    fn manifest_json_fields() {
+        let text = r#"{"version":"0.2.0","zipUrl":"packages/DefinerC-0.2.0.zip","sha256":"abc123","dmftSha256":"def456"}"#;
+        assert_eq!(json_string(text, "version").as_deref(), Some("0.2.0"));
+        assert_eq!(
+            json_string(text, "zipUrl").as_deref(),
+            Some("packages/DefinerC-0.2.0.zip")
+        );
+        assert_eq!(json_string(text, "sha256").as_deref(), Some("abc123"));
+        assert_eq!(json_string(text, "dmftSha256").as_deref(), Some("def456"));
+    }
+
+    #[test]
+    fn url_splitting() {
+        assert_eq!(
+            parse_url("https://update.example.com/manifest.json").unwrap(),
+            (true, "update.example.com".into(), 443, "/manifest.json".into())
+        );
+        assert_eq!(
+            parse_url("http://127.0.0.1:8080/packages/a.zip").unwrap(),
+            (false, "127.0.0.1".into(), 8080, "/packages/a.zip".into())
+        );
+    }
+
+    /// Serves an in-memory manifest and zip over loopback, then runs the real
+    /// download + SHA256 + ready-marker path without touching the update host.
+    #[test]
+    fn check_and_prepare_over_loopback() {
+        let mut zip_bytes = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+            writer
+                .start_file("DefinerC.exe", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"fake-update-binary").unwrap();
+            writer.finish().unwrap();
+        }
+        let zip_hash = hex(&Sha256::digest(&zip_bytes));
+        let manifest = format!(
+            r#"{{"version":"99.0.0","zipUrl":"packages/test.zip","sha256":"{zip_hash}","dmftSha256":""}}"#
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_server = std::sync::Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_server.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0
+                        || header == "\r\n"
+                        || header == "\n"
+                    {
+                        break;
+                    }
+                }
+                let body = if line.contains("packages/test.zip") {
+                    zip_bytes.clone()
+                } else {
+                    manifest.as_bytes().to_vec()
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let mut stream = stream;
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        std::env::set_var("DEFINERC_UPDATE_URL", format!("http://{addr}/manifest.json"));
+        let result = check_and_prepare();
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
+
+        let ready = result.expect("check_and_prepare failed").expect("no update found");
+        assert_eq!(ready.version, "99.0.0");
+        assert_eq!(ready.sha256, zip_hash);
+        assert!(ready.zip_path.is_file());
+        assert_eq!(sha256_file(&ready.zip_path).unwrap(), zip_hash);
+        let _ = fs::remove_file(&ready.zip_path);
+        clear_ready();
+    }
+}
+
+fn dmft_needs_reinstall(dmft_sha256: &str) -> bool {
+    if dmft_sha256.is_empty() {
+        return false;
+    }
+    let installed = PathBuf::from(r"C:\ProgramData\DefinerC\definerc_dmft.dll");
+    sha256_file(&installed)
+        .map(|actual| !actual.eq_ignore_ascii_case(dmft_sha256))
+        .unwrap_or(true)
+}
+
+fn elevate_dmft_install(install_dir: &Path) {
+    let script = install_dir.join("scripts").join("dmft-install.ps1");
+    if !script.is_file() {
+        log("dmft-install.ps1 missing; skipping elevated reinstall");
+        return;
+    }
+    let arg = format!(
+        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" -Force",
+        script.display()
+    );
+    let mut params: Vec<u16> = arg.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: w!("runas"),
+            lpFile: w!("powershell.exe"),
+            lpParameters: windows::core::PCWSTR(params.as_mut_ptr()),
+            nShow: 0,
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut sei).is_ok() {
+            log("requested elevated dmft-install.ps1 -Force");
+            if sei.hProcess != HANDLE::default() && !sei.hProcess.is_invalid() {
+                let _ = CloseHandle(sei.hProcess);
+            }
+        } else {
+            log("failed to request elevated dmft-install.ps1");
+        }
+    }
+}
+
+/// Runs inside `--apply-update`: wait for the parent to exit, unpack the
+/// verified zip over the current install directory, and relaunch the app.
+pub fn apply_update(zip: &Path, parent_pid: u32) -> Result<(), String> {
+    log(&format!("apply_update started: {}", zip.display()));
+    wait_for_parent(parent_pid);
+    let expected = load_ready()
+        .map(|r| r.sha256)
+        .unwrap_or_default();
+    if !expected.is_empty() {
+        let actual = sha256_file(zip)?;
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Err(format!("update zip SHA256 changed: {actual}"));
+        }
+    }
+    let dir = update_dir();
+    let stage = dir.join("stage");
+    if stage.exists() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    fs::create_dir_all(&stage).map_err(|e| format!("create stage: {e}"))?;
+    let file = File::open(zip).map_err(|e| format!("open zip: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("open archive: {e}"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| format!("zip entry {i}: {e}"))?;
+        let Some(name) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let target = stage.join(&name);
+        if entry.is_dir() {
+            fs::create_dir_all(&target).map_err(|e| format!("create {}: {e}", target.display()))?;
+        } else {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+            let mut out = File::create(&target).map_err(|e| format!("create {}: {e}", target.display()))?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| format!("extract {}: {e}", name.display()))?;
+        }
+    }
+    let mut payload = stage.clone();
+    if !payload.join("DefinerC.exe").is_file() {
+        let mut folders = fs::read_dir(&stage).map_err(|e| format!("read stage: {e}"))?.flatten();
+        if let Some(inner) = folders.find(|e| e.path().join("DefinerC.exe").is_file()) {
+            payload = inner.path();
+        } else {
+            return Err("update zip has no DefinerC.exe".into());
+        }
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let install_dir = exe.parent().ok_or("no install dir")?;
+    for entry in fs::read_dir(&payload).map_err(|e| format!("read payload: {e}"))?.flatten() {
+        let src = entry.path();
+        let dest = install_dir.join(entry.file_name());
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            // Nested trees (scripts\, dist\dmft\) are copied recursively.
+            copy_tree(&src, &dest)?;
+        } else {
+            copy_with_fallback(&src, &dest)?;
+        }
+    }
+    let ready = load_ready();
+    if let Some(info) = &ready {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let meta = format!(
+            "{{\n  \"version\": \"{}\",\n  \"sha256\": \"{}\",\n  \"installedAt\": \"{}\"\n}}\n",
+            info.version, info.sha256, secs
+        );
+        let _ = fs::write(install_dir.join("version.json"), meta);
+    }
+    log(&format!("files replaced in {}", install_dir.display()));
+    clear_ready();
+
+    let new_exe = install_dir.join("DefinerC.exe");
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(&new_exe);
+    cmd.arg("--hidden")
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|e| format!("relaunch: {e}"))?;
+
+    // A changed DMFT DLL needs elevation to replace and restart Frame Server.
+    if let Some(info) = &ready {
+        if dmft_needs_reinstall(&info.dmft_sha256) {
+            log("DMFT hash differs; requesting elevated dmft-install.ps1");
+            elevate_dmft_install(install_dir);
+        }
+    }
+    log("apply_update done");
+    Ok(())
+}
+
+fn copy_tree(src: &Path, dest: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))?.flatten() {
+        let target = dest.join(entry.file_name());
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            copy_with_fallback(&entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+

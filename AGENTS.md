@@ -12,7 +12,7 @@ DefinerC 是 Windows 摄像头防偷拍工具。它通过 **Device MFT（DMFT）
 - 主程序：WinUI 3（`naui 0.21`）托盘程序，提供摄像头状态、实时预览、参数滑块、安装/卸载保护、开机自启与状态指示器（HUD）。
 - 状态管道：`\\.\pipe\DefinerCCameraState`，上报/聚合相机状态：`BLACKOUT(1) > LIVE(2) > IDLE(0)`。
 - 共享配置：`%ProgramData%\DefinerC\settings.json`，形如 `{"version":1,"delay_ms":5000,"blur_pct":0,"max_fps":0}`；DMFT 每 500ms 重读配置并检查 `dmft.off` 暂停开关。
-- 后台日志：`%TEMP%\DefinerC-ui.log`、`DefinerC-startup.log`、`DefinerC-script.log`、`DefinerC-preview.log`、`%ProgramData%\DefinerC\dmft.log`。
+- 后台日志：`%TEMP%\DefinerC-ui.log`、`DefinerC-startup.log`、`DefinerC-script.log`、`DefinerC-preview.log`、`DefinerC-update.log`、`%ProgramData%\DefinerC\dmft.log`。
 
 ## 2. 架构
 
@@ -53,6 +53,7 @@ dist/                       构建产物（已 gitignore）
 ```powershell
 cargo check --workspace
 cargo test -p definerc-core
+cargo test -p definerc
 cargo build --release -p definerc -p definerc-dmft
 
 # 打包可移植目录与 zip（需要先复制 DMFT DLL）
@@ -83,7 +84,7 @@ dist\dmft\definerc_dmft.dll
 ## 5. 安装与发布体系
 
 - `scripts/install.ps1`：默认把程序安装到 `C:\DefinerC`（`-InstallDir` 可改），支持本地 zip（`-ZipPath`）或远程 `manifest.json` + 版本化 zip；下载后校验 SHA256，提权运行 `scripts\dmft-install.ps1 -Force` 安装保护，再启动托盘程序。重复运行即更新。支持 `-DryRun`、`-NoInstallProtection`、`-NoRestartFrameServer`、`-NoLaunch`。
-- `scripts/dev/make-release.ps1`：构建并生成 `dist\release\`，包含烘焙了 `-BaseUrl` 的 `install.ps1`、`manifest.json`（版本、build 号、zipUrl、sha256、size）、`packages\DefinerC-<version>.zip` 与 `_headers`（manifest/install 用 `no-store`，packages 用 `immutable`）。`-Upload` 支持 Pages、Workers 静态资源与 R2；Pages 首次部署会自动通过 REST API 创建项目。
+- `scripts/dev/make-release.ps1`：构建并生成 `dist\release\`，包含烘焙了 `-BaseUrl` 的 `install.ps1`、`manifest.json`（版本、build 号、zipUrl、sha256、dmftSha256、size）、`packages\DefinerC-<version>.zip` 与 `_headers`（manifest 为 `application/json; charset=utf-8`、install 为 `text/plain; charset=utf-8`，两者 `no-store`；packages 用 `immutable`）。`-Upload` 支持 Pages、Workers 静态资源与 R2；Pages 首次部署会自动通过 REST API 创建项目。
 - 默认更新源为 `https://update.definerc.baicaizhale.cn`，可用 `-BaseUrl` 覆盖；也可以在 Cloudflare Pages 上自建部署后用新域名重新生成发布目录。
 - 托管要点：通过 Pages REST API 添加自定义域名**不会**自动创建 DNS 记录，需要另行添加指向 `<project>.pages.dev` 的 CNAME；证书签发前域名处于 `pending`、HTTPS 握手失败属正常现象。
 - 认证：长期自动化部署使用带最小权限的 Cloudflare API Token（可设 `No expiration`），通过 `CLOUDFLARE_API_TOKEN` 和 `CLOUDFLARE_ACCOUNT_ID` 环境变量提供给 wrangler；浏览器 OAuth 登录会过期，不适合无人值守发布。凭据只放环境变量，切勿写入仓库。
@@ -103,12 +104,13 @@ dist\dmft\definerc_dmft.dll
 - **实时预览解码**：`Frame` 带会话 id，`on_preview_frame` 丢弃 id 不匹配的帧。不要信任 `MF_MT_DEFAULT_STRIDE`（可能缺失或与实际格式不符），`effective_stride()` 按缓冲区长度推导步幅；RGB32 每行是 `w * 4` 字节而非 `w`。首帧解码结果写 `%TEMP%\DefinerC-preview.log`。
 - **MJPG 黑屏期**：无法原地涂黑的 MJPG 帧采用丢帧（日志 `dropping frames during blackout`）；颜色流优先协商未压缩格式。
 - **DMFT DLL 同步**：改动 DMFT 后要同步 `target/release/definerc_dmft.dll`、`dist/dmft/`、`dist/DefinerC-win-x64/dist/dmft/` 与已安装的 `%ProgramData%\DefinerC\`；对比 sha256 并核对 `dmft.log` 时间戳确认加载的是新版本。
+- **`irm | iex` 一行安装**：PowerShell 5.1 在无 charset 时会按系统 ANSI 解码，部分宿主用 `iex` 解析 `<# ... #>` 多行注释会报「多行注释中缺少终止符 `#>`」。发布端 `_headers` 显式声明 UTF-8 Content-Type、脚本头使用 `#` 单行注释；如仍受宿主差异影响，可用 `& ([scriptblock]::Create((irm <url>/install.ps1)))` 或先下载到文件再 `-File` 执行。更新器使用 WinHTTP，对 `127.0.0.1` / `localhost` 用 `WINHTTP_ACCESS_TYPE_NO_PROXY`，避免系统代理拦截回环测试。
 - **命名约定**：`DefinerC`（产品名）、`definerc`（crate/路径）、`DEFINERC`（环境变量前缀）。CLSID GUID `{20195221-D3E8-4105-9AAB-877ABFEF000E}` 与 DMFT ping 魔数前缀 `0x5045_0000` 保持不变（用于安装前校验 DLL 身份）。
 - **`config.rs` 单测**：使用纯函数 `parse(&str)`，不要直接读 `%ProgramData%`（会被本机设置污染）。
 
 ## 7. 测试与验证
 
-- **核心单测**：`cargo test -p definerc-core`。
+- **核心单测**：`cargo test -p definerc-core`（配置解析等 5 项）；`cargo test -p definerc`（updater 版本比较、JSON 解析、URL 拆分与回环 HTTP 下载 + SHA256 校验共 4 项，无需联网或摄像头）。
 - **相机参考客户端**：`cam-probe` 以普通 Media Foundation 应用方式打开摄像头并统计黑帧/首帧转亮时间，用于验证 DMFT 状态机。
 - **GUI 自动化**：可用 Python `comtypes` 调用 `UIAutomationCore.dll` 枚举控件并操作：`InvokePattern(10000)`、`TogglePattern(10015)`、`RangeValuePattern(10003)`、`ExpandCollapsePattern(10005)`。截图请使用 `PrintWindow(hwnd, hdc, 2)`（`BitBlt` 抓不到 WinUI 3 内容），抓屏进程先 `SetProcessDpiAwareness(2)` 以避免 DPI 虚拟化裁切。
 - **安装流程验证**：`install.ps1 -DryRun` 可无副作用检查全流程；`-ZipPath ... -NoInstallProtection -NoLaunch` 可离线验证解压、哈希与文件复制。
@@ -119,7 +121,9 @@ dist\dmft\definerc_dmft.dll
 - `dmft-harness` 第二轮像素判定报 `live frame 0.00s after the first frame`：DMFT 日志显示两轮各 151 黑帧、约 5.068s 转 live，工具侧判定逻辑仍待核对。
 - MJPG 黑屏期丢帧而非涂黑，与纯黑画面描述存在偏差。
 - `dmft-install.ps1 -NoRestart` 已实现但尚未在管理员环境实测。
-- 应用内自动更新规划中：主程序（位于用户可写目录）可免 UAC 后台静默替换并重启；DMFT DLL 被相机管线加载，变更时需一次 UAC 完成安装与 Frame Server 重启。建议用本地 HTTP 服务模拟 `manifest.json` 验证下载、校验、替换、重启整条链路；正式发布包建议增加离线签名校验，而不仅是 SHA256。
+- 应用内自动更新已实现（`updater.rs`）：启动 30s 后及每 6 小时在后台读取 `manifest.json`，仅当版本号更高时下载 zip 并校验 SHA256，下载结果写入 `%TEMP%\DefinerC-update\ready.json`，失败只记录 `%TEMP%\DefinerC-update.log`。界面只显示「新版本已就绪」与「立即更新」按钮，不弹窗、不抢焦点、不自动弹主窗口；用户点击后由当前 exe 以 `--apply-update <zip> <parent_pid>` 启动独立副本，等待父进程退出后解压替换（占用文件先改名再覆盖）并重新拉起，全程免 UAC。
+- 仅当 `manifest.json` 的 `dmftSha256` 与已安装的 `%ProgramData%\DefinerC\definerc_dmft.dll` 不一致时，更新完成后才通过 `ShellExecuteExW(runas)` 提权运行 `scripts\dmft-install.ps1 -Force`（一次 UAC）。正式发布包若要防托管被篡改，建议增加离线签名校验，而不仅是 SHA256。
+- 自动更新测试开关：`DEFINERC_NO_UPDATE=1` 关闭后台检查，`DEFINERC_UPDATE_URL` 指向自定义 `manifest.json`（如本地 HTTP 服务）。`updater.rs` 内含回环 HTTP 单测，覆盖版本比较、JSON 解析、下载与 SHA256 校验。
 
 ## 9. 贡献约定
 
