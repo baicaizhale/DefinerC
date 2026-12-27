@@ -121,8 +121,8 @@ dist\dmft\definerc_dmft.dll
 - `dmft-harness` 第二轮像素判定报 `live frame 0.00s after the first frame`：DMFT 日志显示两轮各 151 黑帧、约 5.068s 转 live，工具侧判定逻辑仍待核对。
 - MJPG 黑屏期丢帧而非涂黑，与纯黑画面描述存在偏差。
 - `dmft-install.ps1 -NoRestart` 已实现但尚未在管理员环境实测。
-- 应用内自动更新已实现（`updater.rs`）：启动 30s 后及**每小时**在后台读取 `manifest.json`，仅当版本号更高时下载 zip 并校验 SHA256，下载结果写入 `%TEMP%\DefinerC-update\ready.json`，失败只记录 `%TEMP%\DefinerC-update.log`，不弹窗、不抢焦点、不弹主窗口、界面没有任何更新提示或按钮。满足条件时（无摄像头会话、且不需要提权）自动以 `--apply-update <zip> <parent_pid>` 启动独立副本，等待父进程退出后解压替换（占用文件先改名再覆盖）并带 `--hidden` 重新拉起，全程无界面。
-- 为保证「零弹窗」：摄像头正被使用时推迟到下一次检查；若 `manifest.json` 的 `dmftSha256` 与已安装的 `%ProgramData%\DefinerC\definerc_dmft.dll` 不一致（需要 UAC 重装 DMFT），则跳过自动应用并清除 ready 标记，改为由用户手动运行一键安装命令。正式发布包若要防托管被篡改，建议增加离线签名校验，而不仅是 SHA256。
+- 应用内自动更新已实现（`updater.rs`）：启动 30s 后及**每小时**在后台读取 `manifest.json`，仅当版本号更高时下载 zip 并校验 SHA256，下载结果写入 `%TEMP%\DefinerC-update\ready.json`，失败只记录 `%TEMP%\DefinerC-update.log`，不弹窗、不抢焦点、不弹主窗口、界面没有任何更新提示或按钮。摄像头正被使用时推迟到下一次检查。
+- 若 `manifest.json` 的 `dmftSha256` 与已安装的 `%ProgramData%\DefinerC\definerc_dmft.dll` 不一致，自动更新通过 `ShellExecuteExW(runas)` 对自身 exe 弹**唯一一次 UAC**，以 `--apply-update-elevated` 启动隐藏提权副本：解压替换文件、用 Win32 直接覆盖 DMFT DLL 并停止 FrameServer 服务（不拉起 PowerShell，因此没有额外脚本窗口或安全软件脚本提示），完成后写 `%TEMP%\DefinerC-update\done` 并由非提权的 `--wait-update` 副本带 `--hidden` 重新拉起主程序。其余情况走普通 `--apply-update`，全程无任何窗口。正式发布包若要防托管被篡改，建议增加离线签名校验，而不仅是 SHA256。
 - 自动更新测试开关：`DEFINERC_NO_UPDATE=1` 关闭后台检查，`DEFINERC_UPDATE_URL` 指向自定义 `manifest.json`（如本地 HTTP 服务）。`updater.rs` 内含回环 HTTP 单测，覆盖版本比较、JSON 解析、下载与 SHA256 校验。
 
 ## 9. 贡献约定

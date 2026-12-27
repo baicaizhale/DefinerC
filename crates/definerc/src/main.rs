@@ -155,20 +155,34 @@ fn main() {
     // There is no console, so a panic would otherwise leave no trace.
     std::panic::set_hook(Box::new(|info| report_failure(&format!("panic: {info}"))));
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(pos) = args.iter().position(|arg| arg == "--apply-update") {
-        let zip = args.get(pos + 1).map(String::as_str).unwrap_or("");
+    if args.iter().any(|arg| arg == "--wait-update") {
         let parent = args
-            .get(pos + 2)
+            .iter()
+            .skip_while(|arg| *arg != "--wait-update")
+            .nth(1)
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
-        if zip.is_empty() {
-            std::process::exit(1);
-        }
-        if let Err(error) = updater::apply_update(Path::new(zip), parent) {
-            updater::log(&format!("apply_update failed: {error}"));
-            std::process::exit(1);
+        if let Err(error) = updater::wait_and_relaunch(parent) {
+            updater::log(&format!("wait_and_relaunch failed: {error}"));
         }
         return;
+    }
+    for (flag, elevated) in [("--apply-update-elevated", true), ("--apply-update", false)] {
+        if let Some(pos) = args.iter().position(|arg| arg == flag) {
+            let zip = args.get(pos + 1).map(String::as_str).unwrap_or("");
+            let parent = args
+                .get(pos + 2)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            if zip.is_empty() {
+                std::process::exit(1);
+            }
+            if let Err(error) = updater::apply_update(Path::new(zip), parent, elevated) {
+                updater::log(&format!("apply_update failed: {error}"));
+                std::process::exit(1);
+            }
+            return;
+        }
     }
     let hidden = args.iter().any(|arg| arg == "--hidden");
     let demo = args.iter().any(|arg| arg == "--demo");
@@ -905,20 +919,12 @@ impl App {
         self.show_message(if on { None } else { Some("已关闭开机自启动。".into()) });
     }
 
-    /// Applies a verified update completely in the background: no window, no
-    /// focus change, no UAC. Skips when a camera session is active or when the
-    /// update would need elevation (changed DMFT DLL).
+    /// Applies a verified update in the background: no window, no focus
+    /// change, no notification. A changed DMFT DLL shows one UAC prompt;
+    /// anything else is completely silent. Defers while a camera is in use.
     fn on_update_available(&mut self, result: Result<Option<updater::ReadyUpdate>, String>) {
         match result {
             Ok(Some(ready)) => {
-                if updater::requires_admin(&ready) {
-                    updater::log(&format!(
-                        "update {} changes the DMFT DLL; skipping silent apply (no UAC)",
-                        ready.version
-                    ));
-                    updater::clear_ready();
-                    return;
-                }
                 if self.hero_state.borrow().activity != Activity::Idle {
                     updater::log(&format!(
                         "camera in use; deferring silent update {}",

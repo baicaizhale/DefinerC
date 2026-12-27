@@ -1,10 +1,11 @@
-//! Silent background update check and self-replacement.
+//! Background update check and self-replacement.
 //!
-//! The running app downloads the signed-off release zip described by
-//! `manifest.json`, verifies its SHA256, and only acts when the user clicks
-//! "立即更新". Replacement runs in a detached copy of the same executable
-//! (`--apply-update`), so no PowerShell window or extra binary is involved and
-//! no UAC prompt appears unless the DMFT component itself changed.
+//! The running app downloads the verified release zip described by
+//! `manifest.json` and checks its SHA256, with no window or notification.
+//! Replacement runs in a detached copy of the same executable
+//! (`--apply-update`), so no PowerShell window or extra binary is involved.
+//! When the DMFT DLL changed, the worker is launched elevated via a single UAC
+//! prompt and deploys the DLL natively through Win32 (no PowerShell at all).
 
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -13,6 +14,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Services::{
+    CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
+    SERVICE_CONTROL_STOP, SERVICE_STOP,
+};
+use windows::Win32::UI::Shell::{SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
@@ -336,10 +342,37 @@ pub fn check_and_prepare() -> Result<Option<ReadyUpdate>, String> {
     Ok(Some(ready))
 }
 
-/// True when applying this update would require a UAC prompt (changed DMFT DLL).
-/// Silent background updates never trigger elevation.
+/// True when applying this update needs one UAC prompt (changed DMFT DLL).
+/// UAC is the only system dialog the updater is allowed to show.
 pub fn requires_admin(ready: &ReadyUpdate) -> bool {
     dmft_needs_reinstall(&ready.dmft_sha256)
+}
+
+fn done_marker() -> PathBuf {
+    update_dir().join("done")
+}
+
+/// Launches this executable with `runas`: one UAC prompt, hidden, no console
+/// and no PowerShell. The elevated worker is `--apply-update-elevated`.
+fn start_elevated_worker(exe: &Path, zip: &Path, parent_pid: u32) -> Result<(), String> {
+    let dir = exe.parent().unwrap_or(exe);
+    let arg = format!("--apply-update-elevated \"{}\" {parent_pid}", zip.display());
+    let mut params: Vec<u16> = arg.encode_utf16().chain(std::iter::once(0)).collect();
+    let exe_w = HSTRING::from(exe);
+    let dir_w = HSTRING::from(dir);
+    unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(exe_w.as_ptr()),
+            lpParameters: PCWSTR(params.as_mut_ptr()),
+            lpDirectory: PCWSTR(dir_w.as_ptr()),
+            nShow: 0, // SW_HIDE
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut sei).map_err(|e| format!("UAC elevation failed: {e}"))?;
+    }
+    Ok(())
 }
 
 /// If a previous check already downloaded and verified this exact version,
@@ -358,6 +391,26 @@ pub fn existing_ready(version: &str) -> Option<ReadyUpdate> {
 pub fn start_apply(ready: &ReadyUpdate, parent_pid: u32) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     use std::os::windows::process::CommandExt;
+    if requires_admin(ready) {
+        // The elevated worker replaces the files and deploys the new DMFT DLL.
+        // A non-elevated watcher relaunches the app once the worker is done, so
+        // the UI never runs elevated and no extra window is shown.
+        let _ = fs::remove_file(done_marker());
+        start_elevated_worker(&exe, &ready.zip_path, parent_pid)?;
+        let mut watcher = Command::new(&exe);
+        watcher
+            .arg("--wait-update")
+            .arg(parent_pid.to_string())
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        watcher
+            .spawn()
+            .map_err(|e| format!("spawn update watcher: {e}"))?;
+        log(&format!(
+            "spawned elevated DMFT updater for {} (parent {parent_pid})",
+            ready.version
+        ));
+        return Ok(());
+    }
     let mut cmd = Command::new(&exe);
     cmd.arg("--apply-update")
         .arg(&ready.zip_path)
@@ -366,6 +419,27 @@ pub fn start_apply(ready: &ReadyUpdate, parent_pid: u32) -> Result<(), String> {
     cmd.spawn()
         .map_err(|e| format!("spawn updater: {e}"))?;
     log(&format!("spawned updater for {} (parent {parent_pid})", ready.version));
+    Ok(())
+}
+
+/// Waits for the elevated worker's completion marker, then relaunches the app
+/// hidden from this non-elevated process.
+pub fn wait_and_relaunch(parent_pid: u32) -> Result<(), String> {
+    let marker = done_marker();
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    while !marker.is_file() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let _ = fs::remove_file(&marker);
+    wait_for_parent(parent_pid);
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--hidden")
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|e| format!("relaunch: {e}"))?;
+    log("watcher relaunched app hidden");
     Ok(())
 }
 
@@ -521,9 +595,49 @@ fn dmft_needs_reinstall(dmft_sha256: &str) -> bool {
         .unwrap_or(true)
 }
 
-/// Runs inside `--apply-update`: wait for the parent to exit, unpack the
-/// verified zip over the current install directory, and relaunch the app.
-pub fn apply_update(zip: &Path, parent_pid: u32) -> Result<(), String> {
+/// Stops the Camera Frame Server service so it loads the new DMFT DLL on the
+/// next camera session. Errors are non-fatal (the DLL takes effect on reboot).
+fn stop_frame_server() {
+    unsafe {
+        if let Ok(manager) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT) {
+            if let Ok(service) = OpenServiceW(manager, w!("FrameServer"), SERVICE_STOP) {
+                let mut status = std::mem::zeroed();
+                let _ = ControlService(service, SERVICE_CONTROL_STOP, &mut status);
+                let _ = CloseServiceHandle(service);
+                log("requested FrameServer stop");
+            }
+            let _ = CloseServiceHandle(manager);
+        }
+    }
+}
+
+/// Replaces the installed DMFT DLL with the one from the verified update zip.
+/// Runs inside the elevated worker; uses Win32 only, so no PowerShell window
+/// or security-software script prompt is involved.
+fn deploy_dmft(payload: &Path, expected_dmft_sha256: &str) -> Result<(), String> {
+    let data = PathBuf::from(r"C:\ProgramData\DefinerC");
+    if !data.join("dmft-install.json").is_file() {
+        return Err("DMFT backup missing; protection is not installed".into());
+    }
+    let src = payload.join("dist").join("dmft").join("definerc_dmft.dll");
+    if !src.is_file() {
+        return Err(format!("update zip has no DLL at {}", src.display()));
+    }
+    let dest = data.join("definerc_dmft.dll");
+    copy_with_fallback(&src, &dest)?;
+    let actual = sha256_file(&dest)?;
+    if !actual.eq_ignore_ascii_case(expected_dmft_sha256) {
+        return Err(format!("deployed DMFT SHA256 mismatch: {actual}"));
+    }
+    stop_frame_server();
+    log("DMFT DLL deployed and verified");
+    Ok(())
+}
+
+/// Runs inside `--apply-update` or `--apply-update-elevated`: wait for the
+/// parent to exit, unpack the verified zip over the current install directory,
+/// and optionally deploy the DMFT DLL with elevation.
+pub fn apply_update(zip: &Path, parent_pid: u32, elevated: bool) -> Result<(), String> {
     log(&format!("apply_update started: {}", zip.display()));
     wait_for_parent(parent_pid);
     let expected = load_ready()
@@ -595,6 +709,20 @@ pub fn apply_update(zip: &Path, parent_pid: u32) -> Result<(), String> {
     log(&format!("files replaced in {}", install_dir.display()));
     clear_ready();
 
+    if elevated {
+        if let Some(info) = &ready {
+            if dmft_needs_reinstall(&info.dmft_sha256) {
+                if let Err(error) = deploy_dmft(&payload, &info.dmft_sha256) {
+                    log(&format!("deploy_dmft failed: {error}"));
+                    return Err(error);
+                }
+            }
+        }
+        let _ = fs::write(done_marker(), "done\n");
+        log("elevated apply_update done");
+        return Ok(());
+    }
+
     let new_exe = install_dir.join("DefinerC.exe");
     use std::os::windows::process::CommandExt;
     let mut cmd = Command::new(&new_exe);
@@ -602,14 +730,6 @@ pub fn apply_update(zip: &Path, parent_pid: u32) -> Result<(), String> {
         .creation_flags(0x0800_0000)
         .spawn()
         .map_err(|e| format!("relaunch: {e}"))?;
-
-    // Silent mode never requests elevation: a changed DMFT DLL is skipped by
-    // requires_admin() before apply_update is ever started.
-    if let Some(info) = &ready {
-        if dmft_needs_reinstall(&info.dmft_sha256) {
-            log("DMFT hash differs; skipping elevation in silent mode");
-        }
-    }
     log("apply_update done");
     Ok(())
 }
