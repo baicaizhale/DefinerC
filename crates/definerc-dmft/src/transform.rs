@@ -1,7 +1,7 @@
 //! The device transform itself: COM object, stream tables and the pass-through
 //! state machine. See the crate documentation for the protocol.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -307,11 +307,29 @@ fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
 // Initialization
 // ---------------------------------------------------------------------------
 
-/// Puts uncompressed, editable formats ahead of compressed ones (MJPG and
-/// friends) for color streams. Apps can still choose a compressed type if they
-/// do not support any of the uncompressed ones, but the default negotiation
-/// now yields a format we can actually black out, blur and freeze.
+/// Puts uncompressed, editable formats ahead of compressed ones and hides
+/// compressed types (MJPG and friends) whenever an editable type exists at the
+/// same frame size. Sorting alone is not enough: the Windows Camera app picks
+/// MJPG at 720p even when YUY2 is listed first, and compressed samples cannot
+/// be blackened, blurred or frozen in place. Compressed types are kept only at
+/// resolutions with no editable alternative, so unusual cameras still work.
 fn prefer_uncompressed(types: &mut Vec<IMFMediaType>) {
+    let editable_sizes: HashSet<(u32, u32)> = types
+        .iter()
+        .filter_map(|mt| black::layout_of(mt).map(|l| (l.width, l.height)))
+        .collect();
+    let before = types.len();
+    types.retain(|mt| {
+        if black::layout_of(mt).is_some() {
+            return true;
+        }
+        let size = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0);
+        !editable_sizes.contains(&((size >> 32) as u32, size as u32))
+    });
+    let hidden = before - types.len();
+    if hidden > 0 {
+        dmlog::log(format!("hidden {hidden} compressed media types with editable counterparts"));
+    }
     types.sort_by_key(|mt| !black::layout_of(mt).is_some());
 }
 

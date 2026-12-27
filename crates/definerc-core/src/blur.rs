@@ -15,7 +15,9 @@ pub fn radius_for(pct: u32, width: u32, height: u32) -> usize {
     }
     let min = width.min(height) as f64;
     let r = (pct as f64 / 100.0 * min / 14.0).round() as usize;
-    r.clamp(1, 24)
+    // Two O(n) box passes make large radii nearly free, so keep the whole
+    // 0..=100% slider range meaningful instead of saturating around 50%.
+    r.clamp(1, 64)
 }
 
 /// One sliding-window average pass over `len` samples. The window at index `i`
@@ -105,7 +107,8 @@ mod tests {
     #[test]
     fn radius_scales_with_percent() {
         assert_eq!(radius_for(0, 1280, 720), 0);
-        assert_eq!(radius_for(100, 1280, 720), 24);
+        assert_eq!(radius_for(100, 1280, 720), 51);
+        assert!(radius_for(50, 1280, 720) > radius_for(25, 1280, 720));
         assert!(radius_for(10, 1280, 720) >= 1);
     }
 
