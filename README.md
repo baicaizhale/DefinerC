@@ -35,10 +35,10 @@ irm update.definerc.baicaizhale.cn/install.ps1|iex
 
 ## 国内下载慢
 
-安装包有 20 MB 左右，里面大部分是随包附带的 Windows App SDK 运行库。默认更新源在境外，大陆访问容易受跨境线路波动影响。0.1.10 起做了这些处理：
+安装包有 20 MB 左右，里面大部分是随包附带的 Windows App SDK 运行库。默认更新源在境外，大陆访问容易受跨境线路波动影响。0.1.13 起整个更新源（`install.ps1`、清单、zip、分片）都迁到了自建 Cloudflare R2 自定义域名 `update.definerc.baicaizhale.cn`，一行安装命令不变，不再经过 Cloudflare Pages 那条慢链路：
 
-- **分片并发下载 + 多源回退**：发布时把 zip 切成 3 MB 一片，安装脚本和程序内置更新最多开 6 条连接同时拉，单片失败只重下这一片。优先从自建 R2 自定义域名 `r2.definerc.baicaizhale.cn` 拉，其次走 GitHub 公开镜像 + jsDelivr CDN，再回退到更新源的分片和完整 zip。内置更新还会把已下好的分片留在临时目录，下一轮检查只补缺的片。一键安装命令不用改。本机直连实测 21.6 MB 七个分片并发约 3 秒拉完；不同运营商和时段会有波动。
-- **离线装**：在一台机器上下载好 `DefinerC-<版本>.zip`，拷到 U 盘，在目标电脑上运行 `& ([scriptblock]::Create((irm update.definerc.baicaizhale.cn/install.ps1))) -ZipPath D:\DefinerC-0.1.11.zip`。安装脚本只有几 KB，不占下载时间。
+- **分片并发下载 + 多源回退**：发布时把 zip 切成 3 MB 一片，安装脚本和程序内置更新最多开 6 条连接同时拉，单片失败只重下这一片。优先从 R2 域名拉，失败再回退到更新源的分片和完整 zip。内置更新还会把已下好的分片留在临时目录，下一轮检查只补缺的片。本机实测 14 KB 的 `install.ps1` 约 1 秒、21.6 MB 完整 zip 约 5–8 秒；同一链路下 Pages 上 `install.ps1` 要 14.5 秒、`manifest.json` 会超时。不同运营商和时段会有波动。
+- **离线装**：在一台机器上下载好 `DefinerC-<版本>.zip`，拷到 U 盘，在目标电脑上运行 `& ([scriptblock]::Create((irm update.definerc.baicaizhale.cn/install.ps1))) -ZipPath D:\DefinerC-0.1.13.zip`。安装脚本只有 14 KB，不占下载时间。
 - **局域网自建源**：把 `manifest.json` 和 `packages\DefinerC-<版本>.zip` 放到一台内网电脑的目录里，跑 `python -m http.server 8000`，其他电脑用 `-BaseUrl http://192.168.1.10:8000` 安装；程序内置更新也可以设用户环境变量 `DEFINERC_UPDATE_URL=http://192.168.1.10:8000/manifest.json` 走内网。
 - **换个大文件地址**：如果你自己有更快的静态托管，发布时加 `-ZipBaseUrl` 指向那个目录，`manifest.json` 里的 `zipUrl` 就会写成绝对地址，一键安装命令和程序内置更新都不用改。安装脚本和清单仍留在原更新源，只把大文件挪走。注意分片仍从 `BaseUrl` 拉取。
 

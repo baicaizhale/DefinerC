@@ -27,16 +27,16 @@
     Upload with wrangler (needs wrangler login or CLOUDFLARE_API_TOKEN).
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\dev\make-release.ps1 -Target pages -Project definerc
+    powershell -ExecutionPolicy Bypass -File scripts\dev\make-release.ps1 -Upload
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\dev\make-release.ps1 -Target r2 -BaseUrl https://definerc.example.com -Bucket definerc-releases -Upload
+    powershell -ExecutionPolicy Bypass -File scripts\dev\make-release.ps1 -Target pages -Project definerc
 #>
 [CmdletBinding()]
 param(
     [string]$BaseUrl = '',
     [ValidateSet('pages', 'workers-assets', 'r2')]
-    [string]$Target = 'pages',
+    [string]$Target = 'r2',
     [string]$Project = 'definerc',
     [string]$Bucket = 'definerc-mirror',
     [string]$Version = '',

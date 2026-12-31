@@ -5,6 +5,7 @@
 - 默认提示音从原来的单声合成铃改为钉钉 Ding：本机装了钉钉时直接读取钉钉安装目录里的 `ding.wav` 原声播放，没装钉钉时播放按提取出的频率和衰减曲线（700 Hz 与 1050 Hz 两击，间隔 0.26 秒）合成的近似音。
 - 不在发布包里打包钉钉音频文件，只引用本机已有资源，避开公开分发第三方素材的问题。
 - 安装脚本安装保护时改为直接提权 `DefinerC.exe --install-protection`，不再拉起另一个 PowerShell 进程；`-NoRestartFrameServer` 保留兼容。
+- 整个更新源（`install.ps1`、`manifest.json`、完整 zip、分片）迁到 Cloudflare R2 自定义域名 `update.definerc.baicaizhale.cn`，一行安装命令不变；`make-release.ps1` 默认 `-Target` 改为 `r2`。实测 `install.ps1` 从 14.5 秒降到约 1 秒，`manifest.json` 从超时降到约 1 秒，完整 zip 5–8 秒。
 
 ## 0.1.12
 
