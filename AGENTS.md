@@ -106,7 +106,7 @@ dist\dmft\definerc_dmft.dll
 - **MJPG 黑屏期**：无法原地涂黑的 MJPG 帧采用丢帧（日志 `dropping frames during blackout`）；颜色流优先协商未压缩格式。
 - **提示通道（`alerts.rs`）**：五个互相独立的通道，配置存在 `%ProgramData%\DefinerC\alerts.json`（与 `settings.json` 分开，DMFT 不读它）：`warning`（屏幕红色警示）、`pixel`（伪装坏点）、`sound`（提示音）、`toast`（伪装系统通知）、`osd`（系统原生音量浮层）。一次性通道只在相位进入 `PHASE_BLACKOUT` 的那条边上触发，声音最短间隔 3 秒，避免摄像头反复开关时变成机关枪。
 - **系统音量浮层**：Windows 没有公开的「只显示音量 OSD」接口，`alerts::pulse_osd` 用 `SendInput(VK_VOLUME_MUTE)` 连发两次（间隔 80 ms）让 Shell 自己画原生音量条，音量值不变；先用 `IAudioEndpointVolume::GetMute` 读默认渲染设备，已经静音就跳过以免公共电脑突然出声。需要 `Win32_UI_Input_KeyboardAndMouse` 和 `Win32_Media_Audio_Endpoints` 两个 feature。Win10 浮层在左上角，Win11 在屏幕中下；不抢焦点、不留通知记录，但前台若是提权窗口会被 UIPI 拦截而静默失败。
-- **提示音**：`PlaySoundW` 异步播放，三种来源：程序内合成的 16 bit 单声道 WAV（`SND_MEMORY`，缓冲区放在 `OnceLock` 里，异步播放期间不会被释放）、`%SystemRoot%\Media` 下的系统音（`SND_FILENAME`）、用户填的路径。找不到文件时回落到内置铃声。
+- **提示音**：`PlaySoundW` 异步播放，三种来源：默认的钉钉 Ding（`ding_sound()` 从本机钉钉安装目录找 `ding.wav` 以 `SND_FILENAME` 播放原声；未安装钉钉时用 `chime()` 合成的 700 Hz + 1050 Hz 两击 16 bit 单声道 WAV，`SND_MEMORY` 且缓冲区放在 `OnceLock` 里，异步播放期间不会被释放）、`%SystemRoot%\Media` 下的系统音、用户填的路径。公开包不附带钉钉音频文件，只读取本机已有资源。
 - **伪装通知**：走托盘图标的 `NIF_INFO` 气泡（`tray::Tray::balloon`），不弹窗口、不抢焦点；文案只报小更新和小清理，不写「即将重启」这类会让共用电脑上的别人惊慌的内容。
 - **伪装坏点**：`hud::Look` 从枚举改成 `{warning, dot, pixel}` 三个独立布尔，窗口区域用 `CombineRgn(RGN_OR)` 合并；只开 `pixel` 时窗口挪到屏幕 63% / 41% 处，画一个 2 逻辑像素的灰点。
 - **托盘悬停文字**：自 0.1.8 起固定为 `DefinerC`，不随摄像头状态变化（`Tray::set_tooltip` 已删除），否则公共电脑上会被一眼看出。

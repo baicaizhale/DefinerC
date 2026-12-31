@@ -1425,10 +1425,10 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
     warning_check.set_sizing(Sizing::new().min_height(TOUCH_HEIGHT));
     let pixel_check = ui.checkbox("伪装坏点（屏幕上多一个像坏点的小灰点，只有你知道在哪）")?;
     pixel_check.set_sizing(Sizing::new().min_height(TOUCH_HEIGHT));
-    let sound_check = ui.checkbox("提示音（听起来像聊天软件收到消息）")?;
+    let sound_check = ui.checkbox("提示音（钉钉 Ding 收到消息的声音）")?;
     sound_check.set_sizing(Sizing::new().min_height(TOUCH_HEIGHT));
     let sound_combo = ui.combo_box()?;
-    sound_combo.set_items(&["内置叮咚", "系统设备连接音", "自定义音频文件"]);
+    sound_combo.set_items(&["钉钉 Ding 提示音", "系统设备连接音", "自定义音频文件"]);
     sound_combo.set_sizing(field_sizing());
     let sound_file_input = ui.text_input("")?;
     sound_file_input.set_placeholder("自定义音频文件，例如 D:\\sounds\\ding.wav");

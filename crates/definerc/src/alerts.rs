@@ -30,8 +30,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, VK_VOLUME_MUTE,
 };
 
-/// The built-in chime: a short bell, close enough to a chat notification that
-/// nobody asks where it came from.
+/// The default chat sound: plays the DingTalk `ding.wav` installed on this
+/// machine, or a close synthetic copy when DingTalk is not installed.
 pub const SOUND_BUILTIN: u8 = 0;
 /// One of the sounds Windows itself plays, e.g. when a device is plugged in.
 pub const SOUND_SYSTEM: u8 = 1;
@@ -159,21 +159,69 @@ pub fn save(alerts: &Alerts) -> Result<(), String> {
     std::fs::rename(&tmp, &path).map_err(|e| format!("无法保存 {}: {e}", path.display()))
 }
 
-/// A 16 bit mono WAV in memory: two partials a fifth apart with a fast attack
-/// and an exponential decay, which is what makes a tone read as a bell.
+/// The DingTalk notification sound installed on this machine, if present.
+/// Reading the local copy avoids bundling a third-party audio file in the
+/// public package while still playing the exact sound on machines that have it.
+fn ding_sound() -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = std::env::var_os("ProgramFiles(x86)") {
+        roots.push(PathBuf::from(dir).join("DingDing"));
+    }
+    if let Some(dir) = std::env::var_os("ProgramFiles") {
+        roots.push(PathBuf::from(dir).join("DingDing"));
+    }
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        let dir = PathBuf::from(dir);
+        roots.push(dir.join("DingTalk"));
+        roots.push(dir.join("DingDing"));
+    }
+    const REL: [&str; 4] = [
+        "main/current/uiresources/new/common/sound/ding.wav",
+        "main/current_new/uiresources/new/common/sound/ding.wav",
+        "main/current/uiresources/common/sound/ding.wav",
+        "main/current_new/uiresources/common/sound/ding.wav",
+    ];
+    for root in roots {
+        for rel in REL {
+            let candidate = root.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// A 16 bit mono WAV in memory shaped after DingTalk's two-note `ding.wav`:
+/// a 700 Hz strike at 0.12 s, a louder 1050 Hz strike at 0.38 s, each with a
+/// short attack and exponential decay. Used when DingTalk is not installed.
 fn chime() -> &'static [u8] {
     static WAV: OnceLock<Vec<u8>> = OnceLock::new();
     WAV.get_or_init(|| {
         const RATE: u32 = 44_100;
-        let samples = (RATE as f64 * 0.55) as usize;
+        let samples = (RATE as f64 * 1.27) as usize;
         let mut pcm = Vec::with_capacity(samples * 2);
         for index in 0..samples {
             let t = index as f64 / RATE as f64;
-            let envelope = (-t / 0.13).exp() * (t / 0.004).min(1.0);
-            let wave = 0.62 * (std::f64::consts::TAU * 1318.5 * t).sin()
-                + 0.30 * (std::f64::consts::TAU * 1975.5 * t).sin()
-                + 0.12 * (std::f64::consts::TAU * 2637.0 * t).sin();
-            let value = (wave * envelope * 0.55).clamp(-1.0, 1.0);
+            let t1 = t - 0.12;
+            let t2 = t - 0.38;
+            let strike = |dt: f64, tau: f64| -> f64 {
+                if dt < 0.0 {
+                    0.0
+                } else {
+                    (dt / 0.004).min(1.0) * (-dt / tau).exp()
+                }
+            };
+            let first = strike(t1, 0.17)
+                * (0.70 * (std::f64::consts::TAU * 700.0 * t1).sin()
+                    + 0.22 * (std::f64::consts::TAU * 1030.0 * t1).sin()
+                    + 0.10 * (std::f64::consts::TAU * 1740.0 * t1).sin());
+            let second = strike(t2, 0.22)
+                * (0.78 * (std::f64::consts::TAU * 1050.0 * t2).sin()
+                    + 0.24 * (std::f64::consts::TAU * 700.0 * t2).sin()
+                    + 0.18 * (std::f64::consts::TAU * 2120.0 * t2).sin()
+                    + 0.08 * (std::f64::consts::TAU * 3400.0 * t2).sin());
+            let value = (first * 0.45 + second * 0.62).clamp(-1.0, 1.0);
             pcm.extend_from_slice(&((value * i16::MAX as f64) as i16).to_le_bytes());
         }
         let mut wav = Vec::with_capacity(44 + pcm.len());
@@ -220,7 +268,7 @@ pub fn play(kind: u8, custom: &str) -> bool {
             }
         }
         SOUND_SYSTEM => system_sound(),
-        _ => None,
+        _ => ding_sound(),
     };
     match file {
         Some(path) => {
