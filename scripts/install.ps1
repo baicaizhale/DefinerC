@@ -259,38 +259,37 @@ if ($zipFile -and (Test-Path -LiteralPath $zipFile)) {
     Fail 'No package was obtained.'
 }
 
-# Install protection (writes HKLM, so it always runs elevated).
-$dmftScript = Join-Path $InstallDir 'scripts\dmft-install.ps1'
+$exe = Join-Path $InstallDir 'DefinerC.exe'
+
+# Install protection through the native executable itself. It elevates with
+# one UAC prompt and uses Win32 directly, with no script host involved.
 if ($NoInstallProtection) {
     Say 'Skipping protection install (-NoInstallProtection).'
+} elseif ($DryRun) {
+    $how = if (Test-Admin) { 'directly (already elevated)' } else { 'via UAC (Start-Process -Verb RunAs)' }
+    Say "(DryRun) Would run DefinerC.exe --install-protection $how"
+} elseif (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+    Say 'DefinerC.exe not found; skipping protection install.' 'Yellow'
 } else {
-    $argList = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dmftScript`" -Force"
-    if ($NoRestartFrameServer) { $argList += ' -NoRestart' }
-    if ($DryRun) {
-        $how = if (Test-Admin) { 'directly (already elevated)' } else { 'via UAC (Start-Process -Verb RunAs)' }
-        Say "(DryRun) Would run dmft-install.ps1 -Force $how`: $argList"
-    } else {
-        Say 'Installing camera protection (one UAC prompt may appear, plus a HIPS allow prompt if your security software asks)...' 'Yellow'
+    if ($NoRestartFrameServer) { Say 'Note: -NoRestartFrameServer is ignored for native protection install.' 'Yellow' }
+    Say 'Installing camera protection (one UAC prompt may appear)...' 'Yellow'
+    try {
         if (Test-Admin) {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $dmftScript -Force
+            & $exe --install-protection
             $code = $LASTEXITCODE
         } else {
-            try {
-                $proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argList -WindowStyle Hidden -Wait -PassThru
-                $code = $proc.ExitCode
-            } catch {
-                Fail "Could not start the elevated protection installer (UAC cancelled?): $($_.Exception.Message)"
-            }
+            $proc = Start-Process -FilePath $exe -ArgumentList '--install-protection' -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+            $code = $proc.ExitCode
         }
-        if ($code -ne 0) {
-            Say "Protection installer exited with code $code. The files are in $InstallDir; you can retry from the app's 'Install protection...' button." 'Yellow'
-        } else {
-            Say 'Camera protection installed.' 'Green'
-        }
+    } catch {
+        Fail "Could not start the elevated protection installer (UAC cancelled?): $($_.Exception.Message)"
+    }
+    if ($code -ne 0) {
+        Say "Protection installer exited with code $code. The files are in $InstallDir; you can retry from the app's 'Install protection...' button." 'Yellow'
+    } else {
+        Say 'Camera protection installed.' 'Green'
     }
 }
-
-$exe = Join-Path $InstallDir 'DefinerC.exe'
 if (-not $NoLaunch) {
     if ($DryRun) {
         Say "(DryRun) Would launch $exe"
