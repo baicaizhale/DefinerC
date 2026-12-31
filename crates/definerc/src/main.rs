@@ -307,6 +307,7 @@ struct App {
     pixel_check: naui::Checkbox,
     sound_check: naui::Checkbox,
     toast_check: naui::Checkbox,
+    osd_check: naui::Checkbox,
     sound_combo: naui::ComboBox,
     sound_file_input: naui::TextInput,
     /// When a sound was last played, so that a camera opening and closing in a
@@ -422,6 +423,9 @@ impl App {
                 tray.balloon(title, body);
             }
         }
+        if self.alerts.osd {
+            alerts::pulse_osd();
+        }
     }
 
     /// Stores the chosen channels and brings the indicator in line with them.
@@ -444,6 +448,9 @@ impl App {
                 let (title, body) = alerts::toast_text();
                 tray.balloon(title, body);
             }
+        }
+        if self.alerts.osd {
+            alerts::pulse_osd();
         }
         self.preview_indicator();
     }
@@ -1428,6 +1435,8 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
     sound_file_input.set_sizing(field_sizing());
     let toast_check = ui.checkbox("伪装系统通知（显卡驱动更新之类的气泡）")?;
     toast_check.set_sizing(Sizing::new().min_height(TOUCH_HEIGHT));
+    let osd_check = ui.checkbox("系统音量浮层（原生音量条闪一下，音量不变）")?;
+    osd_check.set_sizing(Sizing::new().min_height(TOUCH_HEIGHT));
     let test_button = ui.button("试一下")?;
     test_button.set_tooltip(Some("把勾选的提示方式各演示一遍"));
     test_button.set_sizing(field_sizing());
@@ -1444,6 +1453,7 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
     alerts_inner.append(&sound_combo);
     alerts_inner.append(&sound_file_input);
     alerts_inner.append(&toast_check);
+    alerts_inner.append(&osd_check);
     alerts_inner.append(&test_button);
     alerts_inner.append(&alerts_hint);
     alerts_group.set_child(&alerts_inner);
@@ -1555,6 +1565,7 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         pixel_check: pixel_check.clone(),
         sound_check: sound_check.clone(),
         toast_check: toast_check.clone(),
+        osd_check: osd_check.clone(),
         sound_combo: sound_combo.clone(),
         sound_file_input: sound_file_input.clone(),
         last_sound: None,
@@ -1599,6 +1610,7 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         state.pixel_check.set_checked(chosen.pixel);
         state.sound_check.set_checked(chosen.sound);
         state.toast_check.set_checked(chosen.toast);
+        state.osd_check.set_checked(chosen.osd);
         state.sound_combo.set_selected(chosen.sound_kind as usize);
         state.sound_file_input.set_text(&chosen.sound_file);
     }
@@ -1723,6 +1735,16 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         toast_check.on_toggle(move |on| {
             with(Rc::clone(&app), Rc::clone(&later), move |app| {
                 app.alerts.toast = on;
+                app.apply_alerts();
+            })
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let later = Rc::clone(&later);
+        osd_check.on_toggle(move |on| {
+            with(Rc::clone(&app), Rc::clone(&later), move |app| {
+                app.alerts.osd = on;
                 app.apply_alerts();
             })
         });

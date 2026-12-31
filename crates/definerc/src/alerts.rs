@@ -14,9 +14,20 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use definerc_core::sys::wide;
+use std::time::Duration;
+
 use windows::core::PCWSTR;
 use windows::Win32::Media::Audio::{
-    PlaySoundW, SND_ASYNC, SND_FILENAME, SND_FLAGS, SND_MEMORY, SND_NODEFAULT,
+    eMultimedia, eRender, IMMDeviceEnumerator, PlaySoundW, MMDeviceEnumerator, SND_ASYNC,
+    SND_FILENAME, SND_FLAGS, SND_MEMORY, SND_NODEFAULT,
+};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_TYPE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, VK_VOLUME_MUTE,
 };
 
 /// The built-in chime: a short bell, close enough to a chat notification that
@@ -38,6 +49,8 @@ pub struct Alerts {
     pub sound: bool,
     /// A notification that reads like a driver or definition update.
     pub toast: bool,
+    /// A brief flash of the system's own volume indicator.
+    pub osd: bool,
     /// Which sound `sound` plays.
     pub sound_kind: u8,
     /// The file for `SOUND_CUSTOM`.
@@ -51,6 +64,7 @@ impl Default for Alerts {
             pixel: false,
             sound: false,
             toast: false,
+            osd: false,
             sound_kind: SOUND_BUILTIN,
             sound_file: String::new(),
         }
@@ -114,6 +128,7 @@ pub fn load() -> Alerts {
         pixel: flag(&text, "\"pixel\"").unwrap_or(default.pixel),
         sound: flag(&text, "\"sound\"").unwrap_or(default.sound),
         toast: flag(&text, "\"toast\"").unwrap_or(default.toast),
+        osd: flag(&text, "\"osd\"").unwrap_or(default.osd),
         sound_kind: number(&text, "\"sound_kind\"")
             .map(|kind| kind.min(SOUND_CUSTOM as u32) as u8)
             .unwrap_or(default.sound_kind),
@@ -127,11 +142,12 @@ pub fn save(alerts: &Alerts) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("无法创建 {}: {e}", dir.display()))?;
     }
     let text = format!(
-        "{{\"version\":1,\"warning\":{},\"pixel\":{},\"sound\":{},\"toast\":{},\"sound_kind\":{},\"sound_file\":\"{}\"}}\n",
+        "{{\"version\":1,\"warning\":{},\"pixel\":{},\"sound\":{},\"toast\":{},\"osd\":{},\"sound_kind\":{},\"sound_file\":\"{}\"}}\n",
         alerts.warning,
         alerts.pixel,
         alerts.sound,
         alerts.toast,
+        alerts.osd,
         alerts.sound_kind,
         alerts.sound_file.replace('\\', "\\\\").replace('"', "\\\"")
     );
@@ -233,6 +249,53 @@ pub fn silence() {
     // SAFETY: a null sound with the purge flag stops the current playback.
     unsafe {
         let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0x0040 | SND_ASYNC.0));
+    }
+}
+
+/// Flashes the native Windows volume indicator without changing the volume.
+///
+/// There is no public API to show the volume overlay alone, so this sends the
+/// same system volume-mute key twice with a short gap. Windows draws its own
+/// overlay (top-left on Win10, bottom-centre on Win11) and the level ends up
+/// exactly where it started. Already-muted machines are skipped so a silent
+/// shared PC never suddenly makes a sound.
+pub fn pulse_osd() -> bool {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(
+            &MMDeviceEnumerator,
+            None,
+            CLSCTX_ALL,
+        ) else {
+            return false;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return false;
+        };
+        let Ok(volume) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else {
+            return false;
+        };
+        if volume.GetMute().map(|m| m.as_bool()).unwrap_or(true) {
+            return false;
+        }
+        let event = |flags: KEYBD_EVENT_FLAGS| INPUT {
+            r#type: INPUT_TYPE(INPUT_KEYBOARD.0),
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_VOLUME_MUTE,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let down = event(KEYBD_EVENT_FLAGS(0));
+        let up = event(KEYEVENTF_KEYUP);
+        let first = SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32) == 2;
+        std::thread::sleep(Duration::from_millis(80));
+        let second = SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32) == 2;
+        first && second
     }
 }
 

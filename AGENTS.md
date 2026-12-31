@@ -104,7 +104,8 @@ dist\dmft\definerc_dmft.dll
 - **实时预览解码**：`Frame` 带会话 id，`on_preview_frame` 丢弃 id 不匹配的帧。不要信任 `MF_MT_DEFAULT_STRIDE`（可能缺失或与实际格式不符），`effective_stride()` 按缓冲区长度推导步幅；RGB32 每行是 `w * 4` 字节而非 `w`。首帧解码结果写 `%TEMP%\DefinerC-preview.log`。
 - **分辨率降低（`downscale.rs` + `FramePixels::downscale`）**：0 或 1 为关闭，2..=8 表示每 N×N 源像素取平均合成一个，帧尺寸不变所以不触发媒体类型重协商；4:2:0 / 4:2:2 的色度平面用 `max(1, N/2)`，与亮度块对齐。DMFT 先降分辨率再模糊，日志里记 `pixelated=` 计数。缺字段时默认 0，旧 `settings.json` 无需迁移。
 - **MJPG 黑屏期**：无法原地涂黑的 MJPG 帧采用丢帧（日志 `dropping frames during blackout`）；颜色流优先协商未压缩格式。
-- **提示通道（`alerts.rs`）**：四个互相独立的通道，配置存在 `%ProgramData%\DefinerC\alerts.json`（与 `settings.json` 分开，DMFT 不读它）：`warning`（屏幕红色警示）、`pixel`（伪装坏点）、`sound`（提示音）、`toast`（伪装系统通知）。声音与通知只在相位进入 `PHASE_BLACKOUT` 的那条边上触发一次，且声音最短间隔 3 秒，避免摄像头反复开关时变成机关枪。
+- **提示通道（`alerts.rs`）**：五个互相独立的通道，配置存在 `%ProgramData%\DefinerC\alerts.json`（与 `settings.json` 分开，DMFT 不读它）：`warning`（屏幕红色警示）、`pixel`（伪装坏点）、`sound`（提示音）、`toast`（伪装系统通知）、`osd`（系统原生音量浮层）。一次性通道只在相位进入 `PHASE_BLACKOUT` 的那条边上触发，声音最短间隔 3 秒，避免摄像头反复开关时变成机关枪。
+- **系统音量浮层**：Windows 没有公开的「只显示音量 OSD」接口，`alerts::pulse_osd` 用 `SendInput(VK_VOLUME_MUTE)` 连发两次（间隔 80 ms）让 Shell 自己画原生音量条，音量值不变；先用 `IAudioEndpointVolume::GetMute` 读默认渲染设备，已经静音就跳过以免公共电脑突然出声。需要 `Win32_UI_Input_KeyboardAndMouse` 和 `Win32_Media_Audio_Endpoints` 两个 feature。Win10 浮层在左上角，Win11 在屏幕中下；不抢焦点、不留通知记录，但前台若是提权窗口会被 UIPI 拦截而静默失败。
 - **提示音**：`PlaySoundW` 异步播放，三种来源：程序内合成的 16 bit 单声道 WAV（`SND_MEMORY`，缓冲区放在 `OnceLock` 里，异步播放期间不会被释放）、`%SystemRoot%\Media` 下的系统音（`SND_FILENAME`）、用户填的路径。找不到文件时回落到内置铃声。
 - **伪装通知**：走托盘图标的 `NIF_INFO` 气泡（`tray::Tray::balloon`），不弹窗口、不抢焦点；文案只报小更新和小清理，不写「即将重启」这类会让共用电脑上的别人惊慌的内容。
 - **伪装坏点**：`hud::Look` 从枚举改成 `{warning, dot, pixel}` 三个独立布尔，窗口区域用 `CombineRgn(RGN_OR)` 合并；只开 `pixel` 时窗口挪到屏幕 63% / 41% 处，画一个 2 逻辑像素的灰点。
