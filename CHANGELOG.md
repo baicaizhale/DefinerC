@@ -6,6 +6,7 @@
 - 不在发布包里打包钉钉音频文件，只引用本机已有资源，避开公开分发第三方素材的问题。
 - 安装脚本安装保护时改为直接提权 `DefinerC.exe --install-protection`，不再拉起另一个 PowerShell 进程；`-NoRestartFrameServer` 保留兼容。
 - 整个更新源（`install.ps1`、`manifest.json`、完整 zip、分片）迁到 Cloudflare R2 自定义域名 `update.definerc.baicaizhale.cn`，一行安装命令不变；`make-release.ps1` 默认 `-Target` 改为 `r2`。实测 `install.ps1` 从 14.5 秒降到约 1 秒，`manifest.json` 从超时降到约 1 秒，完整 zip 5–8 秒。
+- 安装脚本解压改用系统自带 `tar.exe`（缺文件时回退 `Expand-Archive`），同一包解压从 1.66 秒降到 0.48 秒，也不再刷进度条；端到端从拉脚本到文件就位实测约 8.5 秒。
 
 ## 0.1.12
 

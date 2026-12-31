@@ -210,7 +210,13 @@ if ($zipFile -and (Test-Path -LiteralPath $zipFile)) {
     $extractDir = Join-Path $work 'extract'
     New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
     Say 'Extracting...'
-    Expand-Archive -LiteralPath $zipFile -DestinationPath $extractDir -Force
+    $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+    if (Test-Path -LiteralPath $tar) {
+        & $tar -xf $zipFile -C $extractDir
+        if ($LASTEXITCODE -ne 0) { Fail "Extract failed (tar exited $LASTEXITCODE)." }
+    } else {
+        Expand-Archive -LiteralPath $zipFile -DestinationPath $extractDir -Force
+    }
 
     # Package layout: either DefinerC.exe at the root, or inside a single folder.
     $payload = $extractDir
