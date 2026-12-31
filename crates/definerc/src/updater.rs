@@ -433,9 +433,11 @@ pub fn check_and_prepare() -> Result<Option<ReadyUpdate>, String> {
         .unwrap_or(0);
     let mut part_bases = Vec::new();
     if let Some(primary) = json_string(&manifest, "partBaseUrl") {
-        let primary = primary.trim_end_matches('/');
-        if !primary.is_empty() {
-            part_bases.push(primary.to_string());
+        for mirror in primary.split('|') {
+            let mirror = mirror.trim().trim_end_matches('/');
+            if !mirror.is_empty() {
+                part_bases.push(mirror.to_string());
+            }
         }
     }
     if let Some(dir_rel) = part_dir {

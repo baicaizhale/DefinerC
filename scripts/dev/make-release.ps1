@@ -18,10 +18,10 @@
     faster one.
 
 .PARAMETER PartsBaseUrl
-    Optional public base URL for the 3 MiB parts directory (e.g. a jsDelivr
-    mirror of a public Git repo). manifest.json records it as partBaseUrl;
-    downloaders try it first and fall back to BaseUrl/partDir. Do not include
-    a trailing slash.
+    Optional public base URL for the 3 MiB parts directory (e.g. an R2 custom
+    domain or a jsDelivr mirror of a public Git repo). Multiple mirrors can be
+    separated with '|'; manifest.json records them in partBaseUrl and
+    downloaders try them in order before BaseUrl/partDir and the full zip.
 
 .PARAMETER Upload
     Upload with wrangler (needs wrangler login or CLOUDFLARE_API_TOKEN).
@@ -38,7 +38,7 @@ param(
     [ValidateSet('pages', 'workers-assets', 'r2')]
     [string]$Target = 'pages',
     [string]$Project = 'definerc',
-    [string]$Bucket = 'definerc-releases',
+    [string]$Bucket = 'definerc-mirror',
     [string]$Version = '',
     [string]$ZipBaseUrl = '',
     [string]$PartsBaseUrl = '',
@@ -129,7 +129,10 @@ $manifest = [ordered]@{
     baseUrl     = $BaseUrl
 }
 if ($PartsBaseUrl) {
-    $manifest['partBaseUrl'] = $PartsBaseUrl.TrimEnd('/')
+    $mirrors = @($PartsBaseUrl -split '\|' | ForEach-Object { $_.Trim().TrimEnd('/') } | Where-Object { $_ })
+    if ($mirrors.Count -gt 0) {
+        $manifest['partBaseUrl'] = ($mirrors -join '|')
+    }
 }
 $utf8 = New-Object Text.UTF8Encoding($false)
 [IO.File]::WriteAllText((Join-Path $OutDir 'manifest.json'), ($manifest | ConvertTo-Json -Depth 4), $utf8)

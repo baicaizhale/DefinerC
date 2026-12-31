@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.1.11
+
+- 分片下载改用自建 Cloudflare R2 自定义域名 `r2.definerc.baicaizhale.cn` 作为首选源，jsDelivr 镜像作为第二源，更新源分片和完整 zip 作为兜底；多个分片源在 `manifest.json` 的 `partBaseUrl` 里用 `|` 分隔，按顺序尝试。
+- 本机直连实测 21.6 MB 七个分片并发 3 秒下完（约 7.2 MB/s），合并后 SHA256 与 manifest 一致；同一链路下 Cloudflare Pages 约 7 KB/s 且不支持 `Range`。
+- R2 支持 HTTP `Range` 请求，自定义域名证书已签发；`make-release.ps1` 的 `-PartsBaseUrl` 支持多个镜像，`-Target r2 -Upload` 默认使用 `definerc-mirror` 桶。
+
 ## 0.1.10
 
 - 发布包增加 3 MB 分片，安装脚本与程序内置更新最多用 6 条连接并发下载，单片失败单独重试，合并后仍按整包 SHA256 校验。

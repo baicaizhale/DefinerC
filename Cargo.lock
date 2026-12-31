@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "cam-probe"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "windows",
  "windows-core",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "definerc"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "definerc-core",
  "naui",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "definerc-core"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "windows",
  "windows-core",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "definerc-dmft"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "definerc-core",
  "windows",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "dmft-harness"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "definerc-core",
  "definerc-dmft",

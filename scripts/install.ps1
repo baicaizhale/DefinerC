@@ -182,7 +182,10 @@ if (-not $zipFile) {
         $expectedSize = if ($manifest.PSObject.Properties['size']) { [int64]$manifest.size } else { 0 }
         $partBases = @()
         if ($manifest.PSObject.Properties['partBaseUrl'] -and $manifest.partBaseUrl) {
-            $partBases += ([string]$manifest.partBaseUrl).TrimEnd('/')
+            foreach ($mirror in ([string]$manifest.partBaseUrl -split '\|')) {
+                $mirror = $mirror.Trim().TrimEnd('/')
+                if ($mirror) { $partBases += $mirror }
+            }
         }
         if ($partDir) { $partBases += "$BaseUrl/$($partDir.TrimStart('/'))" }
         Download-Package $zipUrl $zipFile $partBases $partCount $expectedSize
