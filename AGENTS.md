@@ -38,7 +38,8 @@ Cargo.toml                  workspace: definerc / definerc-core / definerc-dmft 
 crates/definerc-core        config/blur/black/log/report/sys（共享核心与单测）
 crates/definerc-dmft        DMFT COM 实现（transform.rs 状态机、pin.rs、lib.rs）
 crates/definerc             WinUI 3 托盘主程序（main.rs、preview.rs、tray.rs、hud.rs、
-                            pipe.rs、status.rs、autostart.rs、build.rs、winui_extra.rs）
+                            pipe.rs、status.rs、autostart.rs、build.rs、winui_extra.rs、
+                            alerts.rs、protection.rs、updater.rs、assets/tray.ico）
 crates/cam-probe / dmft-harness   诊断与回归工具
 scripts/dmft-install.ps1 / dmft-uninstall.ps1 / dmft-status.ps1 / *.cmd
 scripts/install.ps1         最终用户一键安装脚本
@@ -110,7 +111,7 @@ dist\dmft\definerc_dmft.dll
 - **提示音**：`PlaySoundW` 异步播放，三种来源：默认的钉钉 Ding（`ding_sound()` 从本机钉钉安装目录找 `ding.wav` 以 `SND_FILENAME` 播放原声；未安装钉钉时用 `chime()` 合成的 700 Hz + 1050 Hz 两击 16 bit 单声道 WAV，`SND_MEMORY` 且缓冲区放在 `OnceLock` 里，异步播放期间不会被释放）、`%SystemRoot%\Media` 下的系统音、用户填的路径。公开包不附带钉钉音频文件，只读取本机已有资源。
 - **伪装通知**：走托盘图标的 `NIF_INFO` 气泡（`tray::Tray::balloon`），不弹窗口、不抢焦点；文案只报小更新和小清理，不写「即将重启」这类会让共用电脑上的别人惊慌的内容。
 - **伪装坏点**：`hud::Look` 从枚举改成 `{warning, dot, pixel}` 三个独立布尔，窗口区域用 `CombineRgn(RGN_OR)` 合并；只开 `pixel` 时窗口挪到屏幕 63% / 41% 处，画一个 2 逻辑像素的灰点。
-- **托盘悬停文字**：自 0.1.8 起固定为 `DefinerC`，不随摄像头状态变化（`Tray::set_tooltip` 已删除），否则公共电脑上会被一眼看出。
+- **托盘图标与打开方式**：自 0.1.15 起 `crates/definerc/assets/tray.ico` 由 `scripts/dev/make-icons.py` 生成，外观仿 Win10「你的位置正在使用中」的同心圆（白环 + 白点 + 深色细描边，兼容深浅任务栏），悬停文字固定为「你的位置正在使用中」（`Tray::set_tooltip` 已删除）。左键连点 20 次才发 `Action::Open`（10 秒无点击清零；忽略 `WM_LBUTTONDBLCLK` 以免一次物理点击算两次），右键菜单去掉了「打开主界面」，只留暂停/恢复保护和退出。
 - **DMFT DLL 同步**：改动 DMFT 后要同步 `target/release/definerc_dmft.dll`、`dist/dmft/`、`dist/DefinerC-win-x64/dist/dmft/` 与已安装的 `%ProgramData%\DefinerC\`；对比 sha256 并核对 `dmft.log` 时间戳确认加载的是新版本。
 - **`irm | iex` 一行安装**：PowerShell 5.1 在无 charset 时会按系统 ANSI 解码，部分宿主用 `iex` 解析 `<# ... #>` 多行注释会报「多行注释中缺少终止符 `#>`」。发布端 `_headers` 显式声明 UTF-8 Content-Type、脚本头使用 `#` 单行注释；如仍受宿主差异影响，可用 `& ([scriptblock]::Create((irm <url>/install.ps1)))` 或先下载到文件再 `-File` 执行。更新器使用 WinHTTP，对 `127.0.0.1` / `localhost` 用 `WINHTTP_ACCESS_TYPE_NO_PROXY`，避免系统代理拦截回环测试。
 - **大陆下载慢与分片**：Cloudflare 免费套餐在大陆无节点，Pages 静态资源对 `Range` 请求返回 200 而非 206，不能靠断点续传；实测同一出口下 Pages 分片仅约 7 KB/s 且频繁连接重置。0.1.10 起发布端把 zip 切成 3 MiB 的独立 `.bin` 文件，`manifest.json` 用 `partDir`、`partCount`、`partBaseUrl` 描述，多个镜像在 `partBaseUrl` 里用 `|` 分隔，按顺序回退到 `BaseUrl/partDir` 和完整 zip，并按整包 SHA256 校验。0.1.11 起首选自建 Cloudflare R2 自定义域名 `https://r2.definerc.baicaizhale.cn/packages/<version>/parts`（桶 `definerc-mirror`，`--location apac`，支持 `206 Partial Content`），次选公开仓库 `baicaizhale/DefinerC-mirror` 的 jsDelivr 地址（`@v<版本>` 固定版本；jsDelivr 单文件上限约 20 MB，所以必须切片）；`install.ps1` 用 `HttpClient` 最多 6 条连接并发，`updater.rs` 用 6 个线程并保留已下好的分片。实测 R2 自定义域名 7 片并发 21.6 MB 约 3 秒（约 7.2 MB/s），jsDelivr 约 5 至 8 秒。

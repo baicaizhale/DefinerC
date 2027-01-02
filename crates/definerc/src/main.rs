@@ -13,8 +13,8 @@
 //!   preview of the selected one, and exposes the delay / blur / max-FPS
 //!   sliders. Settings are shared with the hook through
 //!   `%ProgramData%\DefinerC\settings.json`.
-//! * The app starts with Windows, hidden in the notification area. A click on
-//!   its icon opens the main window.
+//! * The app starts with Windows, hidden in the notification area. Twenty
+//!   clicks on its icon open the main window.
 //!
 //! The interface is WinUI 3, through naui.
 //!
@@ -1985,14 +1985,14 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         });
     }
 
-    // The tray icon. Without it a hidden start would be invisible, so the
-    // window is shown in that case.
+    // The tray icon looks like Windows 10's location-in-use indicator, and the
+    // main window only opens after twenty clicks on it.
     let tray = {
         let app = Rc::clone(&app);
         let later = Rc::clone(&later);
         tray::Tray::new(
             TRAY_ICON,
-            "DefinerC",
+            "你的位置正在使用中",
             Box::new(move |action| with(Rc::clone(&app), Rc::clone(&later), move |app| app.on_tray(action))),
         )
     };
@@ -2008,8 +2008,8 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         app.refresh_status();
         app.refresh_indicator();
     }
-    // Registered even for a hidden start: the first tray click opens the
-    // window and needs the ScrollViewer fitted to the real client size.
+    // Registered even for a hidden start: opening from the tray needs the
+    // ScrollViewer fitted to the real client size.
     let scroll_resize = scroll.clone();
     window.on_resize(move |_| fit_scroll(&scroll_resize, hwnd));
     if !hidden || app.borrow().tray.is_none() {

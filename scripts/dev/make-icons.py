@@ -1,20 +1,19 @@
 """Generates the tray icon of DefinerC (crates/definerc/assets/tray.ico).
 
-The picture is a camera lens: a light outer ring, a dark body and a light-red
-centre dot (the same dot the HUD shows while a camera is in use). Three tones so
-that it is visible on both the dark and the light taskbar.
+The shape is the concentric circle Windows 10 shows while an application is
+using location: a white ring around a white dot, with a transparent gap between
+them. A thin dark rim around both shapes keeps it legible on a light taskbar; on
+a dark taskbar it blends into the background, leaving just the white target.
 
 Usage: python scripts/dev/make-icons.py
 """
-import math
 import struct
 import sys
 from pathlib import Path
 
 SIZES = (16, 20, 24, 32, 40, 48, 64)
-LIGHT = (0xEA, 0xEA, 0xEA)
-DARK = (0x21, 0x21, 0x21)
-RED = (0xF2, 0x8B, 0x82)
+WHITE = (0xF5, 0xF5, 0xF5)
+RIM = (0x20, 0x20, 0x20)
 
 
 def inside(x, y, cx, cy, r):
@@ -24,13 +23,15 @@ def inside(x, y, cx, cy, r):
 def color_at(x, y, size):
     """Colour of point (x, y) in a picture of `size` pixels, or None outside."""
     c = (size - 1) / 2
-    r_outer, r_dark, r_dot = 0.475 * size, 0.365 * size, 0.17 * size
-    if inside(x, y, c, c, r_dot):
-        return RED
-    if inside(x, y, c, c, r_dark):
-        return DARK
-    if inside(x, y, c, c, r_outer):
-        return LIGHT
+    r = ((x - c) ** 2 + (y - c) ** 2) ** 0.5 / size
+    if r <= 0.225:
+        return WHITE
+    if r <= 0.250:
+        return RIM
+    if 0.375 <= r <= 0.450:
+        return WHITE
+    if 0.450 < r <= 0.470:
+        return RIM
     return None
 
 

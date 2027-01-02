@@ -1,13 +1,13 @@
 //! The notification-area ("tray") icon: what the app lives in between uses.
 //!
 //! `Shell_NotifyIconW` needs a window to receive its messages, so a message-only
-//! window (never shown anywhere) is created on the UI thread. A left click and
-//! the menu items hand over to the app through the closure given to
+//! window (never shown anywhere) is created on the UI thread. Twenty left clicks
+//! in a row and the menu items hand over to the app through the closure given to
 //! [`Tray::new`]; the closure runs on the UI thread, since the window does.
 
 use std::cell::RefCell;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use definerc_core::sys::wide;
 use windows::core::{PCWSTR, PWSTR};
@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DestroyMenu, DestroyWindow, GetCursorPos, GetSystemMetrics, LoadCursorW,
     MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow, TrackPopupMenu, HICON, HWND_MESSAGE, IDC_ARROW, LR_DEFAULTCOLOR,
-    SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_LBUTTONDBLCLK,
+    SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY,
     WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSEXW,
 };
 
@@ -34,9 +34,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const TRAY_MESSAGE: u32 = WM_USER + 1;
 const ICON_ID: u32 = 1;
 
-const CMD_OPEN: usize = 1;
 const CMD_PAUSE: usize = 2;
 const CMD_QUIT: usize = 3;
+
+/// Left clicks on the icon needed to show the main window. No single click or
+/// double click opens it, so a passer-by cannot stumble into the settings.
+const CLICKS_TO_OPEN: u32 = 20;
+/// Scattered clicks longer than this apart do not add up.
+const CLICK_RESET: Duration = Duration::from_secs(10);
 
 /// What the user asked for through the icon.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -207,6 +212,9 @@ struct State {
     nid: NOTIFYICONDATAW,
     icon: HICON,
     taskbar_created: u32,
+    /// Consecutive left clicks within `CLICK_RESET`.
+    clicks: u32,
+    last_click: Option<Instant>,
     /// Taken out while it runs, so that it may touch the tray again.
     handler: Option<Box<dyn FnMut(Action)>>,
 }
@@ -247,12 +255,9 @@ fn choose(hwnd: HWND) -> usize {
         _ => return 0,
     };
     let paused = crate::status::is_paused();
-    let open = wide("打开主界面");
     let pause = wide(if paused { "恢复保护" } else { "暂停保护" });
     let quit = wide("退出");
     unsafe {
-        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, PCWSTR(open.as_ptr()));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_PAUSE, PCWSTR(pause.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(quit.as_ptr()));
@@ -308,13 +313,54 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         match msg {
             TRAY_MESSAGE => {
                 match lparam.0 as u32 {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => fire(Action::Open),
-                    WM_RBUTTONUP => match choose(hwnd) {
-                        CMD_OPEN => fire(Action::Open),
-                        CMD_PAUSE => fire(Action::Pause(!crate::status::is_paused())),
-                        CMD_QUIT => fire(Action::Quit),
-                        _ => {}
-                    },
+                    // Double clicks send WM_LBUTTONDBLCLK on top of the second
+                    // WM_LBUTTONUP on some shells; ignore them so one physical
+                    // click never counts twice.
+                    WM_LBUTTONUP => {
+                        let now = Instant::now();
+                        let reached = STATE
+                            .try_with(|slot| {
+                                let Ok(mut slot) = slot.try_borrow_mut() else { return false };
+                                let Some(state) = slot.as_mut() else { return false };
+                                if state
+                                    .last_click
+                                    .is_some_and(|at| now.duration_since(at) > CLICK_RESET)
+                                {
+                                    state.clicks = 0;
+                                }
+                                state.last_click = Some(now);
+                                state.clicks += 1;
+                                if state.clicks >= CLICKS_TO_OPEN {
+                                    state.clicks = 0;
+                                    state.last_click = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .ok()
+                            .unwrap_or(false);
+                        if reached {
+                            fire(Action::Open);
+                        }
+                    }
+                    WM_RBUTTONUP => {
+                        // A menu interaction is intentional, not part of the
+                        // click sequence.
+                        let _ = STATE.try_with(|slot| {
+                            if let Ok(mut slot) = slot.try_borrow_mut() {
+                                if let Some(state) = slot.as_mut() {
+                                    state.clicks = 0;
+                                    state.last_click = None;
+                                }
+                            }
+                        });
+                        match choose(hwnd) {
+                            CMD_PAUSE => fire(Action::Pause(!crate::status::is_paused())),
+                            CMD_QUIT => fire(Action::Quit),
+                            _ => {}
+                        }
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -413,6 +459,8 @@ impl Tray {
                     nid,
                     icon,
                     taskbar_created,
+                    clicks: 0,
+                    last_click: None,
                     handler: Some(on_action),
                 });
             });
