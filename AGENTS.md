@@ -99,7 +99,7 @@ dist\dmft\definerc_dmft.dll
 - **滑块与按钮尺寸**：滑块控件必须用 `field_sizing()`（`Fill` 宽 + `min_height(44.0)`）；若被挤到窄列会出现"只能停在 0/100"的假象。
 - **响应式布局**：`Breakpoint::new(700, Horizontal)` 在宽窗口切双列、窄窗口切单列；`hero_canvas` 为手绘渐变状态卡，配色由 `palette(painter.is_dark())` 提供。
 - **HUD 初始可见性**：WinUI 3 窗口创建即显示且默认尺寸约 1280×744 并置顶；`Hud::new` 创建后必须立刻 `Hide()` 并 `MoveAndResize(1×1)`，否则启动瞬间屏幕上会出现黑色遮挡块。
-- **UI 回调重入**：`with(app, later, …)` 已持有 `App` 的可变借用，回调内部不能再 `app.borrow_mut()`，否则在 `extern "system"` 上 panic 会直接 abort。延迟/定时操作应使用 `App::preview_indicator` 的方式，从 `self.ctx` 取 `(app, later)` 再经 `with(...)` 调度。
+- **UI 回调重入**：`with(app, later, …)` 已持有 `App` 的可变借用，回调内部不能再 `app.borrow_mut()`，否则在 `extern "system"` 上 panic 会直接 abort。延迟/定时操作应使用 `App::preview_indicator` 的方式，从 `self.ctx` 取 `(app, later)` 再经 `with(...)` 调度。更隐蔽的坑是「回调循环」：`with()` 在借用冲突时把回调存进 `later`，由下次 blink 的 `drain()` 取出执行；如果在滑块 `on_change` 里调 `sync_sliders()`（内部对每个滑块 `set_value`），WinUI 的 `SetValue2` 同步触发 `ValueChanged`，每次拖动都会往队列里塞 3 个新回调，每个新回调又塞 3 个，队列指数增长，界面卡死并崩溃（0.1.15 最低延迟滑块实测）。滑块联动只能用 `set_slider_quiet()` 安静移动相邻滑块，且绝不从回调里调 `sync_sliders()`。
 - **Win32 回调重入**：`Shell_NotifyIconW` / `DestroyWindow` 会同步回调 `window_proc`；`tray.rs` 全程使用 `try_borrow` 并先复制 `nid` 再调 API，`window_proc` 整体 `catch_unwind`。
 - **退出卡顿**：不要在 UI 线程 `join` 预览线程或调 `MFShutdown`；`Preview::signal_stop()` 仅置标志并 detach，退出顺序 `hud.hide()` → `hud.close()` → `tray.remove()` → `ui.quit()`。
 - **实时预览解码**：`Frame` 带会话 id，`on_preview_frame` 丢弃 id 不匹配的帧。不要信任 `MF_MT_DEFAULT_STRIDE`（可能缺失或与实际格式不符），`effective_stride()` 按缓冲区长度推导步幅；RGB32 每行是 `w * 4` 字节而非 `w`。首帧解码结果写 `%TEMP%\DefinerC-preview.log`。

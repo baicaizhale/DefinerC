@@ -1072,6 +1072,18 @@ fn with(app: Shared, later: Later, f: impl FnOnce(&mut App) + 'static) {
     later.borrow_mut().push(Box::new(move || f(&mut app.borrow_mut())));
 }
 
+/// Moves a slider thumb from inside another callback without starting a new
+/// settings round. `set_value` fires `on_change`, and `with()` queues that
+/// callback whenever we are already inside one; suppressing it makes the
+/// queued job a no-op. Never call `sync_sliders()` from a callback: each call
+/// moves four thumbs, which queues four more callbacks, and the queue grows
+/// without bound (that froze and crashed the app on 0.1.15).
+fn set_slider_quiet(slider: &naui::Slider, value: f64, suppress: &Rc<Cell<bool>>) {
+    suppress.set(true);
+    slider.set_value(value);
+    suppress.set(false);
+}
+
 /// Runs what was kept. A job must not run inside another callback (that is
 /// what the keeping is for), so this stops while one is running; the next
 /// blink goes on. The bound keeps a job that keeps queueing from holding the
@@ -1852,15 +1864,20 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         let app = Rc::clone(&app);
         let later = Rc::clone(&later);
         let suppress = Rc::clone(&app.borrow().suppress_sliders);
+        let max_slider = delay_max_slider.clone();
         delay_min_slider.on_change(move |value| {
             let suppress = Rc::clone(&suppress);
+            let max_slider = max_slider.clone();
             with(Rc::clone(&app), Rc::clone(&later), move |state| {
                 if !suppress.get() {
                     let mut settings = state.settings;
+                    let old_max = settings.delay_max_ms;
                     settings.delay_min_ms = App::snapped_ms(value);
                     settings.delay_max_ms = settings.delay_max_ms.max(settings.delay_min_ms);
                     state.apply_settings(settings);
-                    state.sync_sliders();
+                    if settings.delay_max_ms != old_max {
+                        set_slider_quiet(&max_slider, settings.delay_max_ms as f64 / 1000.0, &suppress);
+                    }
                 }
             });
         });
@@ -1869,15 +1886,20 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         let app = Rc::clone(&app);
         let later = Rc::clone(&later);
         let suppress = Rc::clone(&app.borrow().suppress_sliders);
+        let min_slider = delay_min_slider.clone();
         delay_max_slider.on_change(move |value| {
             let suppress = Rc::clone(&suppress);
+            let min_slider = min_slider.clone();
             with(Rc::clone(&app), Rc::clone(&later), move |state| {
                 if !suppress.get() {
                     let mut settings = state.settings;
+                    let old_min = settings.delay_min_ms;
                     settings.delay_max_ms = App::snapped_ms(value);
                     settings.delay_min_ms = settings.delay_min_ms.min(settings.delay_max_ms);
                     state.apply_settings(settings);
-                    state.sync_sliders();
+                    if settings.delay_min_ms != old_min {
+                        set_slider_quiet(&min_slider, settings.delay_min_ms as f64 / 1000.0, &suppress);
+                    }
                 }
             });
         });
@@ -1886,8 +1908,12 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         let app = Rc::clone(&app);
         let later = Rc::clone(&later);
         let suppress = Rc::clone(&app.borrow().suppress_sliders);
+        let min_slider = delay_min_slider.clone();
+        let max_slider = delay_max_slider.clone();
         delay_random_toggle.on_toggle(move |on| {
             let suppress = Rc::clone(&suppress);
+            let min_slider = min_slider.clone();
+            let max_slider = max_slider.clone();
             with(Rc::clone(&app), Rc::clone(&later), move |state| {
                 if !suppress.get() {
                     let mut settings = state.settings;
@@ -1898,8 +1924,13 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
                         settings.delay_max_ms = (settings.delay_ms + 3_000).min(definerc_core::config::MAX_DELAY_MS);
                     }
                     settings.delay_random = on;
+                    state.fixed_delay_stack.set_visible(!on);
+                    state.range_delay_stack.set_visible(on);
                     state.apply_settings(settings);
-                    state.sync_sliders();
+                    if on {
+                        set_slider_quiet(&min_slider, settings.delay_min_ms as f64 / 1000.0, &suppress);
+                        set_slider_quiet(&max_slider, settings.delay_max_ms as f64 / 1000.0, &suppress);
+                    }
                 }
             });
         });
