@@ -6,12 +6,12 @@
 
 DefinerC 是 Windows 摄像头防偷拍工具。它通过 **Device MFT（DMFT）** 插入 Windows 摄像头管线（Frame Server / DTM 加载），因此任意程序打开摄像头时都会先看到黑屏，随后才放行画面：
 
-- 黑屏延迟：0–10 秒可配置。
+- 黑屏延迟：0–10 秒固定，或开启区间随机后在最低值与最高值之间为每次开摄像头抽一次。
 - 高斯模糊：0–100% 可配置（黑屏结束后叠加）。
 - 最大 FPS：通过重复上一帧定格实现。
 - 主程序：WinUI 3（`naui 0.21`）托盘程序，提供摄像头状态、实时预览、参数滑块、安装/卸载保护、开机自启与状态指示器（HUD）。
 - 状态管道：`\\.\pipe\DefinerCCameraState`，上报/聚合相机状态：`BLACKOUT(1) > LIVE(2) > IDLE(0)`。
-- 共享配置：`%ProgramData%\DefinerC\settings.json`，形如 `{"version":1,"delay_ms":5000,"blur_pct":0,"max_fps":0,"downscale":0}`；DMFT 每 500ms 重读配置并检查 `dmft.off` 暂停开关。
+- 共享配置：`%ProgramData%\DefinerC\settings.json`，形如 `{"version":1,"delay_ms":5000,"delay_random":false,"delay_min_ms":2000,"delay_max_ms":8000,"blur_pct":0,"max_fps":0,"downscale":0}`；DMFT 每 500ms 重读配置并检查 `dmft.off` 暂停开关。旧文件缺少 `delay_random` / `delay_min_ms` / `delay_max_ms` 时视为固定 `delay_ms`。
 - 后台日志：`%TEMP%\DefinerC-ui.log`、`DefinerC-startup.log`、`DefinerC-script.log`、`DefinerC-preview.log`、`DefinerC-update.log`、`%ProgramData%\DefinerC\dmft.log`。
 
 ## 2. 架构
@@ -103,6 +103,7 @@ dist\dmft\definerc_dmft.dll
 - **退出卡顿**：不要在 UI 线程 `join` 预览线程或调 `MFShutdown`；`Preview::signal_stop()` 仅置标志并 detach，退出顺序 `hud.hide()` → `hud.close()` → `tray.remove()` → `ui.quit()`。
 - **实时预览解码**：`Frame` 带会话 id，`on_preview_frame` 丢弃 id 不匹配的帧。不要信任 `MF_MT_DEFAULT_STRIDE`（可能缺失或与实际格式不符），`effective_stride()` 按缓冲区长度推导步幅；RGB32 每行是 `w * 4` 字节而非 `w`。首帧解码结果写 `%TEMP%\DefinerC-preview.log`。
 - **分辨率降低（`downscale.rs` + `FramePixels::downscale`）**：0 或 1 为关闭，2..=8 表示每 N×N 源像素取平均合成一个，帧尺寸不变所以不触发媒体类型重协商；4:2:0 / 4:2:2 的色度平面用 `max(1, N/2)`，与亮度块对齐。DMFT 先降分辨率再模糊，日志里记 `pixelated=` 计数。缺字段时默认 0，旧 `settings.json` 无需迁移。
+- **随机延迟区间（`config::DelayPicker`）**：UI 上「延迟随机区间」开关只改 `settings.json` 的 `delay_random` / `delay_min_ms` / `delay_max_ms`；DMFT 在每个 capture session 开始时用 SplitMix64（时间 + 原子序号种子，无新依赖）从闭区间抽一次，存到 `Session::delay_ms`，`live_at()` 只认这个字段，所以同一次开摄像头不会因每 500ms 重读配置反复重抽。运行中改配置且尚未放行时会重抽一次；已经放行不会倒回黑屏。旧配置文件只有 `delay_ms`，解析时 `min=max=delay_ms`，行为不变。
 - **MJPG 黑屏期**：无法原地涂黑的 MJPG 帧采用丢帧（日志 `dropping frames during blackout`）；颜色流优先协商未压缩格式。
 - **提示通道（`alerts.rs`）**：五个互相独立的通道，配置存在 `%ProgramData%\DefinerC\alerts.json`（与 `settings.json` 分开，DMFT 不读它）：`warning`（屏幕红色警示）、`pixel`（伪装坏点）、`sound`（提示音）、`toast`（伪装系统通知）、`osd`（系统原生音量浮层）。一次性通道只在相位进入 `PHASE_BLACKOUT` 的那条边上触发，声音最短间隔 3 秒，避免摄像头反复开关时变成机关枪。
 - **系统音量浮层**：Windows 没有公开的「只显示音量 OSD」接口，`alerts::pulse_osd` 用 `SendInput(VK_VOLUME_MUTE)` 连发两次（间隔 80 ms）让 Shell 自己画原生音量条，音量值不变；先用 `IAudioEndpointVolume::GetMute` 读默认渲染设备，已经静音就跳过以免公共电脑突然出声。需要 `Win32_UI_Input_KeyboardAndMouse` 和 `Win32_Media_Audio_Endpoints` 两个 feature。Win10 浮层在左上角，Win11 在屏幕中下；不抢焦点、不留通知记录，但前台若是提权窗口会被 UIPI 拦截而静默失败。

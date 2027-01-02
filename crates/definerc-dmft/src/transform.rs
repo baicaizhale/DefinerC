@@ -18,7 +18,7 @@ use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIA
 use windows_core::{implement, Interface, OutRef, Ref, Result, GUID, HRESULT, IUnknown};
 
 use definerc_core::black::{self, FrameLayout};
-use definerc_core::config::{self, Settings};
+use definerc_core::config::{self, DelayPicker, Settings};
 use definerc_core::log as dmlog;
 use definerc_core::report;
 use definerc_core::sys::{allocated_string, guid_string, hr_hex, mf_err, GUID_NULL};
@@ -90,18 +90,21 @@ struct Session {
     start: Option<Instant>,
     first_frame: Option<Instant>,
     live_reported: bool,
+    /// Delay drawn for this capture session (fixed, or one random pick).
+    delay_ms: u32,
 }
 
-/// Instant from which real frames may pass: `delay_ms` after the later of
-/// "session started" and "first color frame arrived", so the user always gets
-/// the full configured delay even when the camera needs time to warm up.
-fn live_at(session: &Session, delay_ms: u32) -> Option<Instant> {
+/// Instant from which real frames may pass: the session's drawn `delay_ms`
+/// after the later of "session started" and "first color frame arrived", so
+/// the user always gets the full chosen delay even when the camera needs time
+/// to warm up.
+fn live_at(session: &Session) -> Option<Instant> {
     let base = match (session.start, session.first_frame) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (Some(a), None) => Some(a),
         _ => None,
     };
-    base.map(|b| b + Duration::from_millis(delay_ms as u64))
+    base.map(|b| b + Duration::from_millis(session.delay_ms as u64))
 }
 
 struct State {
@@ -128,6 +131,8 @@ struct State {
     /// False while the kill-switch file exists: pass everything through.
     blackout_enabled: bool,
     settings: Settings,
+    /// Source of one random delay per capture session.
+    picker: DelayPicker,
     config_check: Option<Instant>,
     session: Session,
 }
@@ -157,12 +162,14 @@ impl State {
             warnings: 0,
             blackout_enabled: true,
             settings: Settings::default(),
+            picker: DelayPicker::from_now(),
             config_check: None,
             session: Session {
                 active: false,
                 start: None,
                 first_frame: None,
                 live_reported: false,
+                delay_ms: Settings::default().delay_ms,
             },
         }
     }
@@ -207,15 +214,18 @@ impl State {
         }
         let active = self.streaming && self.any_output_running();
         if active && !self.session.active {
+            // Settings and the escape hatch are reloaded at every session
+            // start, and also periodically while streaming. The delay is drawn
+            // once per session so a long capture never re-rolls it.
+            self.settings = config::load();
+            let delay_ms = self.picker.delay_ms(&self.settings);
             self.session = Session {
                 active: true,
                 start: Some(Instant::now()),
                 first_frame: None,
                 live_reported: false,
+                delay_ms,
             };
-            // Settings and the escape hatch are reloaded at every session
-            // start, and also periodically while streaming.
-            self.settings = config::load();
             self.config_check = Some(Instant::now() + CONFIG_POLL);
             self.blackout_enabled = !kill_switch_on();
             self.frames_in = 0;
@@ -237,11 +247,19 @@ impl State {
                 self.session.live_reported = true;
                 report::session_live(self.instance, 0);
             }
+            let delay_info = if self.settings.delay_random {
+                format!(
+                    "delay={}ms (random {}..{}ms)",
+                    delay_ms, self.settings.delay_min_ms, self.settings.delay_max_ms
+                )
+            } else {
+                format!("delay={}ms (fixed)", delay_ms)
+            };
             dmlog::log(format!(
-                "#{} session start: {} (delay={}ms blur={}% max_fps={} downscale={}x)",
+                "#{} session start: {} ({} blur={}% max_fps={} downscale={}x)",
                 self.instance,
                 if self.blackout_enabled { "blackout begins" } else { "kill switch active, passing through" },
-                self.settings.delay_ms, self.settings.blur_pct, self.settings.max_fps, self.settings.downscale
+                delay_info, self.settings.blur_pct, self.settings.max_fps, self.settings.downscale
             ));
         } else if !active && self.session.active {
             self.session.active = false;
@@ -562,8 +580,22 @@ fn process_input(st: &mut State, stream: u32, psample: Ref<IMFSample>) -> Result
     // Slider changes and the pause switch take effect on a running session
     // without requiring the application to reopen the camera.
     if st.config_check.is_none_or(|t| now >= t) {
+        let previous = st.settings;
         st.settings = config::load();
         st.blackout_enabled = !kill_switch_on();
+        // Slider edits take effect on a running blackout, but a live session
+        // never goes back to black.
+        if st.settings != previous && st.session.active && !st.session.live_reported {
+            st.session.delay_ms = st.picker.delay_ms(&st.settings);
+            dmlog::log(format!(
+                "#{} delay updated: {}ms (random={} {}..{}ms)",
+                st.instance,
+                st.session.delay_ms,
+                st.settings.delay_random,
+                st.settings.delay_min_ms,
+                st.settings.delay_max_ms
+            ));
+        }
         st.config_check = Some(now + CONFIG_POLL);
     }
     let color = st.inputs[in_idx].color;
@@ -575,10 +607,7 @@ fn process_input(st: &mut State, stream: u32, psample: Ref<IMFSample>) -> Result
         if session.active && color && session.first_frame.is_none() {
             session.first_frame = Some(now);
         }
-        session.active
-            && color
-            && st.blackout_enabled
-            && live_at(session, st.settings.delay_ms).is_some_and(|t| now < t)
+        session.active && color && st.blackout_enabled && live_at(session).is_some_and(|t| now < t)
     };
 
     if black {

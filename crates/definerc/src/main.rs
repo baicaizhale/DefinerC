@@ -314,15 +314,23 @@ struct App {
     /// loop does not turn into a machine gun.
     last_sound: Option<Instant>,
 
+    delay_random_toggle: naui::Toggle,
+    fixed_delay_stack: naui::Stack,
+    range_delay_stack: naui::Stack,
     delay_slider: naui::Slider,
+    delay_min_slider: naui::Slider,
+    delay_max_slider: naui::Slider,
     blur_slider: naui::Slider,
     fps_slider: naui::Slider,
     downscale_slider: naui::Slider,
     delay_label: naui::Label,
+    delay_min_label: naui::Label,
+    delay_max_label: naui::Label,
     blur_label: naui::Label,
     fps_label: naui::Label,
     downscale_label: naui::Label,
     suppress_sliders: Rc<Cell<bool>>,
+    delay_picker: definerc_core::config::DelayPicker,
     settings: Settings,
 
     camera_list: naui::Stack,
@@ -552,7 +560,12 @@ impl App {
     /// Refreshes the sliders from `self.settings` without firing `on_change`.
     fn sync_sliders(&self) {
         self.suppress_sliders.set(true);
+        self.delay_random_toggle.set_on(self.settings.delay_random);
+        self.fixed_delay_stack.set_visible(!self.settings.delay_random);
+        self.range_delay_stack.set_visible(self.settings.delay_random);
         self.delay_slider.set_value(self.settings.delay_ms as f64 / 1000.0);
+        self.delay_min_slider.set_value(self.settings.delay_min_ms as f64 / 1000.0);
+        self.delay_max_slider.set_value(self.settings.delay_max_ms as f64 / 1000.0);
         self.blur_slider.set_value(self.settings.blur_pct as f64);
         self.fps_slider.set_value(self.settings.max_fps as f64);
         self.downscale_slider.set_value(self.settings.downscale as f64);
@@ -561,9 +574,23 @@ impl App {
     }
 
     fn update_setting_labels(&self) {
-        self.delay_label.set_text(&format!(
-            "延迟打开画面：{:.1} 秒（0–10 秒）",
-            self.settings.delay_ms as f64 / 1000.0
+        let s = &self.settings;
+        self.delay_label.set_text(&if s.delay_random {
+            format!(
+                "延迟打开画面：{:.1}–{:.1} 秒（每次打开随机）",
+                s.delay_min_ms as f64 / 1000.0,
+                s.delay_max_ms as f64 / 1000.0
+            )
+        } else {
+            format!("延迟打开画面：{:.1} 秒（固定，0–10 秒）", s.delay_ms as f64 / 1000.0)
+        });
+        self.delay_min_label.set_text(&format!(
+            "最低延迟：{:.1} 秒",
+            s.delay_min_ms as f64 / 1000.0
+        ));
+        self.delay_max_label.set_text(&format!(
+            "最高延迟：{:.1} 秒",
+            s.delay_max_ms as f64 / 1000.0
         ));
         self.blur_label.set_text(&format!("实时画面高斯模糊：{}%", self.settings.blur_pct));
         let fps_text = if self.settings.max_fps == 0 {
@@ -581,14 +608,8 @@ impl App {
         self.downscale_label.set_text(&downscale_text);
     }
 
-    fn apply_settings(&mut self, delay_secs: f64, blur_pct: f64, max_fps: f64, downscale: f64) {
-        let delay_ms = ((delay_secs.clamp(0.0, 10.0) * 2.0).round() as u32) * 500;
-        let new = Settings {
-            delay_ms,
-            blur_pct: blur_pct.round().clamp(0.0, 100.0) as u32,
-            max_fps: max_fps.round().clamp(0.0, 30.0) as u32,
-            downscale: downscale.round().clamp(0.0, 8.0) as u32,
-        };
+    fn apply_settings(&mut self, new: Settings) {
+        let new = new.clamp();
         if new == self.settings {
             self.update_setting_labels();
             return;
@@ -598,6 +619,11 @@ impl App {
             self.show_message(Some(error));
         }
         self.update_setting_labels();
+    }
+
+    /// 0.5 second steps for every delay slider, matching the old fixed slider.
+    fn snapped_ms(secs: f64) -> u32 {
+        ((secs.clamp(0.0, 10.0) * 2.0).round() as u32) * 500
     }
 
     /// Reads what is installed and shows it.
@@ -851,7 +877,7 @@ impl App {
     /// configured delay, the dot for four seconds, then nothing. Scheduled
     /// through the shared handles so no borrow is held across the timer.
     fn preview_indicator(&mut self) {
-        let delay = self.settings.delay_ms.max(500);
+        let delay = self.delay_picker.delay_ms(&self.settings).max(500);
         self.preview_phase = Some((PHASE_BLACKOUT, Instant::now() + Duration::from_millis(delay as u64)));
         self.blink_on = true;
         self.refresh_indicator();
@@ -1373,9 +1399,31 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
     settings_inner.set_sizing(Sizing::fill_width());
     settings_inner.set_align(Align::Fill);
     settings_inner.set_spacing(10.0);
-    let delay_label = ui.label("延迟打开画面：5.0 秒（0–10 秒）")?;
+    let delay_random_toggle = ui.toggle("延迟随机区间（每次打开摄像头在区间内随机取一个时间）")?;
+    delay_random_toggle.set_sizing(Sizing::new().min_height(TOUCH_HEIGHT));
+    let delay_label = ui.label("延迟打开画面：5.0 秒（固定，0–10 秒）")?;
+    let fixed_delay_stack = ui.stack(Orientation::Vertical)?;
+    fixed_delay_stack.set_sizing(Sizing::fill_width());
+    fixed_delay_stack.set_align(Align::Fill);
+    fixed_delay_stack.set_spacing(10.0);
     let delay_slider = ui.slider(0.0, 10.0)?;
     delay_slider.set_sizing(field_sizing());
+    fixed_delay_stack.append(&delay_slider);
+    let range_delay_stack = ui.stack(Orientation::Vertical)?;
+    range_delay_stack.set_sizing(Sizing::fill_width());
+    range_delay_stack.set_align(Align::Fill);
+    range_delay_stack.set_spacing(10.0);
+    let delay_min_label = ui.label("最低延迟：2.0 秒")?;
+    let delay_min_slider = ui.slider(0.0, 10.0)?;
+    delay_min_slider.set_sizing(field_sizing());
+    let delay_max_label = ui.label("最高延迟：8.0 秒")?;
+    let delay_max_slider = ui.slider(0.0, 10.0)?;
+    delay_max_slider.set_sizing(field_sizing());
+    range_delay_stack.append(&delay_min_label);
+    range_delay_stack.append(&delay_min_slider);
+    range_delay_stack.append(&delay_max_label);
+    range_delay_stack.append(&delay_max_slider);
+    range_delay_stack.set_visible(false);
     let blur_label = ui.label("实时画面高斯模糊：0%")?;
     let blur_slider = ui.slider(0.0, 100.0)?;
     blur_slider.set_sizing(field_sizing());
@@ -1385,8 +1433,10 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
     let downscale_label = ui.label("分辨率降低：不降低（原始像素）")?;
     let downscale_slider = ui.slider(0.0, 8.0)?;
     downscale_slider.set_sizing(field_sizing());
+    settings_inner.append(&delay_random_toggle);
     settings_inner.append(&delay_label);
-    settings_inner.append(&delay_slider);
+    settings_inner.append(&fixed_delay_stack);
+    settings_inner.append(&range_delay_stack);
     settings_inner.append(&blur_label);
     settings_inner.append(&blur_slider);
     settings_inner.append(&fps_label);
@@ -1569,15 +1619,23 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
         sound_combo: sound_combo.clone(),
         sound_file_input: sound_file_input.clone(),
         last_sound: None,
+        delay_random_toggle: delay_random_toggle.clone(),
+        fixed_delay_stack: fixed_delay_stack.clone(),
+        range_delay_stack: range_delay_stack.clone(),
         delay_slider: delay_slider.clone(),
+        delay_min_slider: delay_min_slider.clone(),
+        delay_max_slider: delay_max_slider.clone(),
         blur_slider: blur_slider.clone(),
         fps_slider: fps_slider.clone(),
         downscale_slider: downscale_slider.clone(),
         delay_label: delay_label.clone(),
+        delay_min_label: delay_min_label.clone(),
+        delay_max_label: delay_max_label.clone(),
         blur_label: blur_label.clone(),
         fps_label: fps_label.clone(),
         downscale_label: downscale_label.clone(),
         suppress_sliders: Rc::new(Cell::new(false)),
+        delay_picker: definerc_core::config::DelayPicker::from_now(),
         settings: status::load_settings(),
         camera_list: camera_list.clone(),
         camera_buttons: Vec::new(),
@@ -1783,8 +1841,65 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
             let suppress = Rc::clone(&suppress);
             with(Rc::clone(&app), Rc::clone(&later), move |state| {
                 if !suppress.get() {
-                    let settings = state.settings;
-                    state.apply_settings(value, settings.blur_pct as f64, settings.max_fps as f64, settings.downscale as f64);
+                    let mut settings = state.settings;
+                    settings.delay_ms = App::snapped_ms(value);
+                    state.apply_settings(settings);
+                }
+            });
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let later = Rc::clone(&later);
+        let suppress = Rc::clone(&app.borrow().suppress_sliders);
+        delay_min_slider.on_change(move |value| {
+            let suppress = Rc::clone(&suppress);
+            with(Rc::clone(&app), Rc::clone(&later), move |state| {
+                if !suppress.get() {
+                    let mut settings = state.settings;
+                    settings.delay_min_ms = App::snapped_ms(value);
+                    settings.delay_max_ms = settings.delay_max_ms.max(settings.delay_min_ms);
+                    state.apply_settings(settings);
+                    state.sync_sliders();
+                }
+            });
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let later = Rc::clone(&later);
+        let suppress = Rc::clone(&app.borrow().suppress_sliders);
+        delay_max_slider.on_change(move |value| {
+            let suppress = Rc::clone(&suppress);
+            with(Rc::clone(&app), Rc::clone(&later), move |state| {
+                if !suppress.get() {
+                    let mut settings = state.settings;
+                    settings.delay_max_ms = App::snapped_ms(value);
+                    settings.delay_min_ms = settings.delay_min_ms.min(settings.delay_max_ms);
+                    state.apply_settings(settings);
+                    state.sync_sliders();
+                }
+            });
+        });
+    }
+    {
+        let app = Rc::clone(&app);
+        let later = Rc::clone(&later);
+        let suppress = Rc::clone(&app.borrow().suppress_sliders);
+        delay_random_toggle.on_toggle(move |on| {
+            let suppress = Rc::clone(&suppress);
+            with(Rc::clone(&app), Rc::clone(&later), move |state| {
+                if !suppress.get() {
+                    let mut settings = state.settings;
+                    if on && settings.delay_min_ms == settings.delay_max_ms {
+                        // Upgrading an old fixed-delay config: open a usable
+                        // interval around the current delay.
+                        settings.delay_min_ms = settings.delay_ms.saturating_sub(3_000);
+                        settings.delay_max_ms = (settings.delay_ms + 3_000).min(definerc_core::config::MAX_DELAY_MS);
+                    }
+                    settings.delay_random = on;
+                    state.apply_settings(settings);
+                    state.sync_sliders();
                 }
             });
         });
@@ -1797,8 +1912,9 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
             let suppress = Rc::clone(&suppress);
             with(Rc::clone(&app), Rc::clone(&later), move |state| {
                 if !suppress.get() {
-                    let settings = state.settings;
-                    state.apply_settings(settings.delay_ms as f64 / 1000.0, value, settings.max_fps as f64, settings.downscale as f64);
+                    let mut settings = state.settings;
+                    settings.blur_pct = value.round().clamp(0.0, 100.0) as u32;
+                    state.apply_settings(settings);
                 }
             });
         });
@@ -1811,8 +1927,9 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
             let suppress = Rc::clone(&suppress);
             with(Rc::clone(&app), Rc::clone(&later), move |state| {
                 if !suppress.get() {
-                    let settings = state.settings;
-                    state.apply_settings(settings.delay_ms as f64 / 1000.0, settings.blur_pct as f64, value, settings.downscale as f64);
+                    let mut settings = state.settings;
+                    settings.max_fps = value.round().clamp(0.0, 30.0) as u32;
+                    state.apply_settings(settings);
                 }
             });
         });
@@ -1825,13 +1942,9 @@ fn build(ui: &naui::Ui, hidden: bool, demo: bool) -> naui::Result<()> {
             let suppress = Rc::clone(&suppress);
             with(Rc::clone(&app), Rc::clone(&later), move |state| {
                 if !suppress.get() {
-                    let settings = state.settings;
-                    state.apply_settings(
-                        settings.delay_ms as f64 / 1000.0,
-                        settings.blur_pct as f64,
-                        settings.max_fps as f64,
-                        value,
-                    );
+                    let mut settings = state.settings;
+                    settings.downscale = value.round().clamp(0.0, 8.0) as u32;
+                    state.apply_settings(settings);
                 }
             });
         });
