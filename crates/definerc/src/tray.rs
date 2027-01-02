@@ -97,17 +97,18 @@ fn icon_image(ico: &[u8], size: u32) -> Option<&[u8]> {
 /// on the taskbar or only in the hidden overflow.
 const ICON_SETTINGS: &str = r"Control Panel\NotifyIconSettings";
 
-/// A new icon goes into the hidden overflow by default, where nobody finds
-/// it. The setting that puts it on the taskbar is a registry value Explorer
-/// watches; it is written as soon as Explorer has made the key (it does that
-/// when the icon is first added, a moment later).
-fn promote_on_taskbar() {
+/// A new icon goes into the hidden overflow (`^` / "show hidden icons") by
+/// default; `IsPromoted = 1` is what pulls it out onto the taskbar. Earlier
+/// versions set that to 1, so clear it for our exe once Explorer has made the
+/// key (it does that a moment after the icon is first added). Explorer watches
+/// the value and moves the icon into the overflow without a restart.
+fn hide_in_overflow() {
     let Ok(exe) = std::env::current_exe() else { return };
     let exe = exe.to_string_lossy().to_lowercase();
     let root_path = wide(ICON_SETTINGS);
-    for attempt in 0..20 {
+    for attempt in 0..40 {
         if attempt > 0 {
-            thread::sleep(Duration::from_millis(150));
+            thread::sleep(Duration::from_millis(250));
         }
         let mut root = Default::default();
         // SAFETY: a predefined key, only queried; the subkey is closed below.
@@ -148,7 +149,7 @@ fn promote_on_taskbar() {
         unsafe { let _ = RegCloseKey(root); }
         if let Some(name) = found {
             let subkey = wide(&format!(r"{ICON_SETTINGS}\{name}"));
-            let value = 1u32.to_le_bytes();
+            let value = 0u32.to_le_bytes();
             // SAFETY: the value is four bytes, as told.
             unsafe {
                 let _ = RegSetKeyValueW(
@@ -484,8 +485,8 @@ impl Tray {
         // This polls the registry until Explorer publishes the icon key; do
         // it off the UI thread so a slow Explorer never freezes the window.
         let _ = thread::Builder::new()
-            .name("DefinerC-TrayPromote".into())
-            .spawn(promote_on_taskbar);
+            .name("DefinerC-TrayHide".into())
+            .spawn(hide_in_overflow);
         Ok(Tray { _private: () })
     }
 
